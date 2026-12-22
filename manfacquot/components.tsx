@@ -157,7 +157,7 @@ export const FileViewerModal = ({ design: initialDesign, onClose }) => {
                                     )}>
                                         <Viewer
                                             modelUrl={modelUrl}
-                                            fileExtension={(modelUrl.split('.').pop().toLowerCase()) as any}
+                                            fileExtension={(modelUrl.split('?')[0].split('#')[0].split('.').pop()?.toLowerCase() || 'stl') as any}
                                             view={view}
                                             isViewLocked={isViewLocked}
                                             onUserInteraction={() => setIsViewLocked(false)}

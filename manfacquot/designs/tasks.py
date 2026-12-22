@@ -1,6 +1,8 @@
 import logging
 import os
+import struct
 import tempfile
+import zlib
 from decimal import Decimal # For precise arithmetic
 
 import boto3
@@ -463,74 +465,155 @@ def perform_fbm_analysis(file_path, file_extension, material="Aluminum", quantit
 
 
 
+def _write_png_rgb(output_path, img_uint8):
+    """Write an (H, W, 3) uint8 numpy array as an 8-bit RGB PNG using stdlib only."""
+    height, width, channels = img_uint8.shape
+    if channels != 3:
+        raise ValueError(f"Expected 3 RGB channels, got {channels}")
+
+    raw_rows = b"".join(b"\x00" + img_uint8[y].tobytes() for y in range(height))
+    compressed = zlib.compress(raw_rows, level=6)
+
+    def _chunk(chunk_type, data):
+        crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", compressed)
+        + _chunk(b"IEND", b"")
+    )
+    with open(output_path, "wb") as f:
+        f.write(png_bytes)
+
+
 def generate_snapshot(file_path, output_path):
     """
-    Generates a static isometric PNG snapshot of a 3D file (STL/STEP/IGES).
-    Uses pythonocc-core for offscreen rendering.
+    Generates a static 256x256 isometric shaded PNG snapshot from an STL file.
+    Uses pure numpy + numpy-stl + stdlib zlib/struct so it runs headless
+    without OpenGL/Xvfb (avoiding missing OCC.Core.OpenGl builds).
     """
-    if not PYTHONOCC_AVAILABLE:
-        logger.error("pythonocc-core not available for snapshot generation.")
+    if not NUMPY_STL_AVAILABLE:
+        logger.error("numpy/numpy-stl not available for snapshot generation.")
         return False
 
     try:
-        from OCC.Core.V3d import V3d_Viewer
-        from OCC.Core.Aspect import Aspect_DisplayConnection
-        from OCC.Core.OpenGl import OpenGl_GraphicDriver
-        from OCC.Core.BRepMesh import BRepMesh_IncrementalMesh
-        from OCC.Core.Quantity import Quantity_Color, Quantity_TOC_RGB
-        
-        # 1. Load the shape
         file_ext = os.path.splitext(file_path)[1].lower()
-        shape = None
-        if file_ext == '.stl':
-            from OCC.Core.StlAPI import StlAPI_Reader
-            reader = StlAPI_Reader()
-            shape = TopoDS_Shape()
-            reader.Read(shape, file_path)
-        elif file_ext in ['.step', '.stp']:
-            shape = read_step_file(file_path)
-        elif file_ext in ['.iges', '.igs']:
-            shape = read_iges_file(file_path)
-            
-        if not shape or shape.IsNull():
+        if file_ext != '.stl':
+            logger.warning(f"Snapshot generation expects an STL mesh; got {file_ext}")
             return False
 
-        # 2. Setup Viewer & Offscreen View
-        display_conn = Aspect_DisplayConnection()
-        driver = OpenGl_GraphicDriver(display_conn)
-        viewer = V3d_Viewer(driver)
-        view = viewer.CreateView()
-        
-        # Enable offscreen rendering (required for headless servers)
-        # Note: Depending on the OCC build, this may require Xvfb on Linux
-        
-        # 3. Create AIS Context and Display Shape
-        from OCC.Core.AIS import AIS_InteractiveContext, AIS_Shape
-        context = AIS_InteractiveContext(viewer)
-        ais_shape = AIS_Shape(shape)
-        
-        # Set a nice color (Neon Cyan-ish)
-        color = Quantity_Color(0.0, 0.9, 0.9, Quantity_TOC_RGB)
-        ais_shape.SetColor(color)
-        context.Display(ais_shape, True)
-        
-        # 4. Position Camera (Isometric)
-        view.SetProj(1, -1, 1) # Standard Isometric
-        view.FitAll()
-        view.ZFitAll()
-        
-        # 5. Set Background (Deep Space Black)
-        view.SetBgGradientColors(
-            Quantity_Color(0.04, 0.04, 0.06, Quantity_TOC_RGB),
-            Quantity_Color(0.02, 0.02, 0.04, Quantity_TOC_RGB),
-            2, True
-        )
-        
-        # 6. Dump to File
-        # We use a reasonably high resolution for the thumbnail
-        view.Dump(output_path)
-        
-        return os.path.exists(output_path)
+        loaded = stl_mesh.Mesh.from_file(file_path)
+        vectors = numpy.asarray(loaded.vectors, dtype=numpy.float64)
+        if vectors.size == 0 or vectors.ndim != 3 or vectors.shape[1:] != (3, 3):
+            logger.warning(f"Snapshot generation skipped empty/invalid mesh: {file_path}")
+            return False
+
+        # Normalize vertices to [-1, 1] centered at bounding-box midpoint
+        flat_verts = vectors.reshape(-1, 3)
+        vmin = flat_verts.min(axis=0)
+        vmax = flat_verts.max(axis=0)
+        center = (vmin + vmax) * 0.5
+        extent = float((vmax - vmin).max())
+        if extent <= 1e-12 or not numpy.isfinite(extent):
+            logger.warning(f"Snapshot generation skipped zero-extent mesh: {file_path}")
+            return False
+        verts = (vectors - center) / (extent * 0.5)
+
+        # Isometric rotation: azimuth 45 deg around Y, elevation ~35.264 deg around X
+        az = numpy.radians(45.0)
+        el = numpy.arctan(1.0 / numpy.sqrt(2.0))
+        cos_a, sin_a = numpy.cos(az), numpy.sin(az)
+        cos_e, sin_e = numpy.cos(el), numpy.sin(el)
+
+        rot_y = numpy.array([
+            [cos_a, 0.0, sin_a],
+            [0.0, 1.0, 0.0],
+            [-sin_a, 0.0, cos_a],
+        ], dtype=numpy.float64)
+        rot_x = numpy.array([
+            [1.0, 0.0, 0.0],
+            [0.0, cos_e, -sin_e],
+            [0.0, sin_e, cos_e],
+        ], dtype=numpy.float64)
+        rot = rot_x @ rot_y
+
+        rotated = verts @ rot.T  # shape (N, 3, 3)
+
+        # Face normals & flat directional lighting (two-sided so winding never blacks out)
+        e1 = rotated[:, 1, :] - rotated[:, 0, :]
+        e2 = rotated[:, 2, :] - rotated[:, 0, :]
+        normals = numpy.cross(e1, e2)
+        norm_len = numpy.linalg.norm(normals, axis=1, keepdims=True)
+        valid_mask = (norm_len[:, 0] > 1e-12)
+        if not numpy.any(valid_mask):
+            return False
+
+        rotated = rotated[valid_mask]
+        normals = normals[valid_mask] / norm_len[valid_mask]
+
+        light_dir = numpy.array([0.4, 0.7, 0.6], dtype=numpy.float64)
+        light_dir /= numpy.linalg.norm(light_dir)
+        intensity = 0.32 + 0.68 * numpy.abs(normals @ light_dir)
+        base_color = numpy.array([59.0, 130.0, 246.0], dtype=numpy.float64)  # #3b82f6
+        colors = numpy.clip(intensity[:, None] * base_color[None, :], 0, 255).astype(numpy.uint8)
+
+        # Painter's algorithm: sort back-to-front by centroid Z
+        depths = rotated[:, :, 2].mean(axis=1)
+        order = numpy.argsort(depths)
+        rotated = rotated[order]
+        colors = colors[order]
+
+        # Fit projected X/Y cleanly into 256x256 canvas with padding
+        size = 256
+        padding = 24
+        px_min_x, px_max_x = rotated[:, :, 0].min(), rotated[:, :, 0].max()
+        px_min_y, px_max_y = rotated[:, :, 1].min(), rotated[:, :, 1].max()
+        proj_extent = max(float(px_max_x - px_min_x), float(px_max_y - px_min_y), 1e-12)
+        scale = (size - 2 * padding) / proj_extent
+        mid_x = 0.5 * (px_min_x + px_max_x)
+        mid_y = 0.5 * (px_min_y + px_max_y)
+
+        sx = (rotated[:, :, 0] - mid_x) * scale + size * 0.5
+        sy = -(rotated[:, :, 1] - mid_y) * scale + size * 0.5
+
+        img = numpy.empty((size, size, 3), dtype=numpy.uint8)
+        img[:, :] = (15, 23, 42)  # #0f172a dark slate background
+
+        for i in range(rotated.shape[0]):
+            x0, x1, x2 = sx[i, 0], sx[i, 1], sx[i, 2]
+            y0, y1, y2 = sy[i, 0], sy[i, 1], sy[i, 2]
+
+            min_x = max(int(numpy.floor(min(x0, x1, x2))), 0)
+            max_x = min(int(numpy.ceil(max(x0, x1, x2))), size - 1)
+            min_y = max(int(numpy.floor(min(y0, y1, y2))), 0)
+            max_y = min(int(numpy.ceil(max(y0, y1, y2))), size - 1)
+            if min_x > max_x or min_y > max_y:
+                continue
+
+            denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+            if abs(denom) < 1e-8:
+                # Sub-pixel sliver: paint centroid pixel to avoid holes on thin edges
+                cx = min(max(int(round((x0 + x1 + x2) / 3.0)), 0), size - 1)
+                cy = min(max(int(round((y0 + y1 + y2) / 3.0)), 0), size - 1)
+                img[cy, cx] = colors[i]
+                continue
+
+            xs = numpy.arange(min_x, max_x + 1, dtype=numpy.float64)[None, :] + 0.5
+            ys = numpy.arange(min_y, max_y + 1, dtype=numpy.float64)[:, None] + 0.5
+            inv_denom = 1.0 / denom
+            w0 = ((y1 - y2) * (xs - x2) + (x2 - x1) * (ys - y2)) * inv_denom
+            w1 = ((y2 - y0) * (xs - x2) + (x0 - x2) * (ys - y2)) * inv_denom
+            w2 = 1.0 - w0 - w1
+            mask = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
+            if numpy.any(mask):
+                patch = img[min_y:max_y + 1, min_x:max_x + 1]
+                patch[mask] = colors[i]
+
+        _write_png_rgb(output_path, img)
+        return os.path.exists(output_path) and os.path.getsize(output_path) > 0
 
     except Exception as e:
         logger.error(f"Snapshot Generation Failed: {e}", exc_info=True)
@@ -665,6 +748,7 @@ def analyze_cad_file(self, design_id):
 
             # --- Perform CAD Analysis (shared for both local and S3 storage) ---
             if local_file_path:
+                view_file_path = None
                 if file_extension == '.stl':
                     if NUMPY_STL_AVAILABLE:
                         geometric_data = perform_stl_analysis(local_file_path)
@@ -712,11 +796,21 @@ def analyze_cad_file(self, design_id):
                 # --- Generate Snapshot (Isometric Image) ---
                 try:
                     thumb_path = local_file_path.rsplit('.', 1)[0] + '_thumb.png'
-                    if generate_snapshot(local_file_path, thumb_path):
+                    snapshot_source = (
+                        view_file_path
+                        if (view_file_path and view_file_path.lower().endswith('.stl') and os.path.exists(view_file_path))
+                        else local_file_path
+                    )
+                    if generate_snapshot(snapshot_source, thumb_path):
                         thumb_key = s3_file_key.rsplit('.', 1)[0] + '_thumb.png'
                         geometric_data['thumbnail_key'] = thumb_key
                         if not settings.USE_LOCAL_STORAGE and s3_client is not None:
-                            s3_client.upload_file(thumb_path, settings.AWS_STORAGE_BUCKET_NAME, thumb_key)
+                            s3_client.upload_file(
+                                thumb_path,
+                                settings.AWS_STORAGE_BUCKET_NAME,
+                                thumb_key,
+                                ExtraArgs={'ContentType': 'image/png'},
+                            )
                         logger.info(f"Successfully generated thumbnail: {thumb_key}")
                 except Exception as thumb_err:
                     logger.warning(f"Thumbnail generation failed (non-critical): {thumb_err}")

@@ -165,7 +165,8 @@ const Model: React.FC<ModelProps> = ({ modelUrl, fileExtension, onLoad, viewport
 
   const renderLoader = () => {
     const props = { url: modelUrl, viewportMode, materialOverride };
-    switch (fileExtension) {
+    const cleanExt = String(fileExtension || '').split('?')[0].split('#')[0].toLowerCase();
+    switch (cleanExt) {
       case 'stl': return <STLModel {...props} />;
       case 'obj': return <OBJModel {...props} />;
       case 'gltf':
