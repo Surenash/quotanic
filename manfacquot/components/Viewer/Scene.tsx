@@ -33,6 +33,15 @@ const Scene: React.FC<SceneProps> = ({
   const targetPosition = useRef(new THREE.Vector3(5, 5, 5));
   const [modelBounds, setModelBounds] = useState<THREE.Box3 | null>(null);
   const [baseDistance, setBaseDistance] = useState(10);
+  const loadTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (loadTimerRef.current !== null) {
+        window.clearTimeout(loadTimerRef.current);
+      }
+    };
+  }, []);
 
   // Force camera update when size changes (e.g. sidebar or fullscreen)
   useEffect(() => {
@@ -66,9 +75,13 @@ const Scene: React.FC<SceneProps> = ({
     }
     
     if (onLoadComplete) {
+      if (loadTimerRef.current !== null) {
+        window.clearTimeout(loadTimerRef.current);
+      }
       // Use a small delay to ensure the 3D geometry has fully painted 
       // and the camera transition is settled before taking the screenshot.
-      setTimeout(() => {
+      loadTimerRef.current = window.setTimeout(() => {
+        loadTimerRef.current = null;
         onLoadComplete();
       }, 200);
     }

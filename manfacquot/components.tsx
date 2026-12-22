@@ -147,7 +147,7 @@ export const FileViewerModal = ({ design: initialDesign, onClose }) => {
                         <>
                             <div style={{ flex: 1, background: '#0a0a0f', position: 'relative', minWidth: 0, minHeight: 0, overflow: 'hidden' }}>
                                 {isSupported && modelUrl ? (
-                                    <ErrorBoundary fallback={(error) => (
+                                    <ErrorBoundary resetKey={modelUrl} fallback={(error) => (
                                         <div style={{ height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: 'var(--status-error)', padding: '24px', textAlign: 'center' }}>
                                             <AlertTriangleIcon style={{ width: '48px', height: '48px', marginBottom: '16px' }} />
                                             <p>Failed to load 3D preview.</p>
@@ -1911,6 +1911,7 @@ export const DesignThumbnail = ({ modelUrl, thumbnailUrl, designId, designName }
             ) : (
                 actualUrl ? (
                     <ErrorBoundary
+                        resetKey={actualUrl}
                         fallback={(error) => {
                             console.error(`[DesignThumbnail] 💥 Error rendering ${designName}:`, error);
                             return <CubeIcon style={{ width: '24px', height: '24px' }} color="red" />;

@@ -17,22 +17,67 @@ export const clearTokens = () => {
     localStorage.removeItem('refreshToken');
 };
 
+let refreshPromise: Promise<string | null> | null = null;
+
+async function refreshAccessToken(): Promise<string | null> {
+    const { refresh } = getTokens();
+    if (!refresh) return null;
+    if (!refreshPromise) {
+        refreshPromise = fetch(`${API_BASE_URL}/auth/token/refresh/`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refresh }),
+        })
+            .then(async (res) => {
+                if (!res.ok) return null;
+                const data = await res.json();
+                if (!data?.access) return null;
+                localStorage.setItem('accessToken', data.access);
+                if (data.refresh) {
+                    localStorage.setItem('refreshToken', data.refresh);
+                }
+                return data.access as string;
+            })
+            .catch(() => null)
+            .finally(() => {
+                refreshPromise = null;
+            });
+    }
+    return refreshPromise;
+}
+
 export const api = {
-    async request(endpoint: string, options: RequestInit = {}) {
+    async request(endpoint: string, options: RequestInit = {}, _isRetry: boolean = false): Promise<any> {
         const headers = new Headers(options.headers || {});
         const { access } = getTokens();
-        if (access) {
+        if (access && !endpoint.startsWith('/auth/token/')) {
             headers.set('Authorization', `Bearer ${access}`);
         }
-        if (options.body && !(options.body instanceof FormData)) {
+        const serializedBody =
+            options.body && !(options.body instanceof FormData) && typeof options.body !== 'string'
+                ? JSON.stringify(options.body)
+                : options.body;
+        if (serializedBody && !(serializedBody instanceof FormData)) {
             headers.set('Content-Type', 'application/json');
-            options.body = JSON.stringify(options.body);
         }
 
-        const response = await fetch(`${API_BASE_URL}${endpoint}`, { ...options, headers });
+        const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+            ...options,
+            body: serializedBody,
+            headers,
+        });
 
         if (!response.ok) {
-            if (response.status === 401) {
+            const isAuthTokenEndpoint =
+                endpoint.startsWith('/auth/token/');
+
+            if (response.status === 401 && !isAuthTokenEndpoint) {
+                if (!_isRetry) {
+                    const newAccess = await refreshAccessToken();
+                    if (newAccess) {
+                        return this.request(endpoint, options, true);
+                    }
+                }
                 clearTokens();
                 window.location.href = '/login';
             }
@@ -40,7 +85,6 @@ export const api = {
 
             // For validation errors (400), try to extract field-specific errors
             if (response.status === 400 && typeof errorData === 'object' && !errorData.detail) {
-                // Format validation errors like: "field1: error message, field2: error message"
                 const errorMessages = Object.entries(errorData)
                     .map(([field, errors]) => {
                         const errorList = Array.isArray(errors) ? errors : [errors];
@@ -127,10 +171,11 @@ export const api = {
         return this.request(`/designs/${designId}/quotes/`, { method: 'POST', body: quoteData });
     },
 
-    declineQuoteRequest(designId: string) {
-        // Mock decline - in real app would interact with backend
-        console.log(`MOCK API: Declining quote request for design ${designId}`);
-        return new Promise(resolve => setTimeout(() => resolve({ success: true, designId }), 300));
+    declineQuoteRequest(quoteId: string) {
+        return this.request(`/quotes/${quoteId}/`, {
+            method: 'PATCH',
+            body: { status: 'rejected' },
+        });
     },
 
     getActiveOrders() {

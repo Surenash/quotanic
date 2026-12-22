@@ -52,7 +52,7 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
       setTokens(response.access, response.refresh);
       const fetchedUser = await api.getMe();
 
-      if (fetchedUser.role !== role && role !== 'admin') {
+      if (fetchedUser.role !== role && fetchedUser.role !== 'admin' && !fetchedUser.is_staff) {
           clearTokens();
           setIsAuthenticated(false);
           setUser(null);

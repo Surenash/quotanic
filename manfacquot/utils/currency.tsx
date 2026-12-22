@@ -4,7 +4,7 @@ const CurrencyContext = React.createContext({
     currency: 'USD',
     rates: {} as Record<string, number>,
     setCurrency: (c: string) => { },
-    formatPrice: (amount: number | string) => '',
+    formatPrice: (amount: number | string): string => '',
     ratesError: null as string | null,
     isLoadingRates: true
 });
@@ -81,12 +81,18 @@ export const CurrencyProvider = ({ children }: { children: React.ReactNode }) =>
 
     const formatPrice = (amount: number | string) => {
         if (amount === undefined || amount === null || amount === '') return 'N/A';
-        
-        const stringVal = String(amount);
-        const cleanString = stringVal.split(' ')[0].replace(/[^0-9.-]/g, '');
-        const numericAmount = parseFloat(cleanString);
-        
-        if (isNaN(numericAmount)) return stringVal;
+
+        let numericAmount: number;
+        if (typeof amount === 'number') {
+            numericAmount = amount;
+        } else {
+            const stringVal = String(amount).trim();
+            const match = stringVal.replace(/,/g, '').match(/-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/);
+            if (!match) return stringVal;
+            numericAmount = Number(match[0]);
+        }
+
+        if (!Number.isFinite(numericAmount)) return String(amount);
 
         // Ensure we have the rate for the target currency
         const rate = rates[currency];

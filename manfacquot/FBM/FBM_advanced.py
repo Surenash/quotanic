@@ -607,395 +607,6 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
 
 # Advanced Toolpath Generator with sophisticated strategies
 
-class AdvancedToolpathGenerator(ToolpathGenerator):
-    """Enhanced toolpath generation with advanced strategies including Turning"""
-    
-    def __init__(self, features: List[AdvancedMachiningFeature]):
-        # Convert features list to base type for parent init
-        super().__init__(features)
-        self.material = "Aluminum"  # Default
-        
-    def generate_turning_operations(self, turn_feature: AdvancedMachiningFeature) -> List[MachiningOperation]:
-        """Generate turning operations for external cylindrical features"""
-        operations = []
-        diameter = turn_feature.diameter
-        length = turn_feature.depth # depth represents length for turned features
-        
-        # 1. OD Roughing
-        rough_op = MachiningOperation(
-            operation_id=self.operation_counter,
-            operation_name=f"Turn Roughing Ø{round(diameter, 2)}mm x {round(length, 2)}mm",
-            feature=turn_feature,
-            strategy=MachiningStrategy.ROUGHING,
-            tool_type=ToolType.BORING_BAR, # Using generic turning tool indicator
-            tool_diameter=round(diameter, 3),
-            cutting_speed=120,
-            feed_rate=0.25, # mm/rev for turning
-            depth_of_cut=2.0,
-            stepover=0,
-            number_of_passes=3,
-            estimated_time=1.5,
-            setup_required=1,
-            priority=5, # Turning usually happens early
-            spindle_speed=self._calculate_spindle_speed(diameter, 120),
-            coolant="Flood",
-            notes="Outer diameter roughing cycle"
-        )
-        operations.append(rough_op)
-        self.operation_counter += 1
-        
-        # 2. OD Finishing
-        finish_op = MachiningOperation(
-            operation_id=self.operation_counter,
-            operation_name=f"Turn Finishing Ø{round(diameter, 2)}mm",
-            feature=turn_feature,
-            strategy=MachiningStrategy.FINISHING,
-            tool_type=ToolType.BORING_BAR,
-            tool_diameter=round(diameter, 3),
-            cutting_speed=180,
-            feed_rate=0.1,
-            depth_of_cut=0.5,
-            stepover=0,
-            number_of_passes=1,
-            estimated_time=1.0,
-            setup_required=1,
-            priority=6,
-            spindle_speed=self._calculate_spindle_speed(diameter, 180),
-            coolant="Flood",
-            notes="Outer diameter finishing for surface quality"
-        )
-        operations.append(finish_op)
-        self.operation_counter += 1
-
-        # Heuristic: Threading
-        # Standard metric threads approx minor diameters: M4(~3.1), M5(~4.0), M6(~4.8), M8(~6.2-6.5), M10(~8.0), M12(~9.8)
-        # Standard metric threads approx major diameters: 4, 5, 6, 8, 10, 12
-        is_thread_candidate = False
-        thread_spec = ""
-        pitch = 1.0
-        
-        if 6.0 <= diameter <= 6.3 or 7.8 <= diameter <= 8.2:
-            is_thread_candidate = True
-            thread_spec = "M8-1.25"
-            pitch = 1.25
-        elif 4.6 <= diameter <= 4.9 or 5.8 <= diameter <= 6.2:
-            is_thread_candidate = True
-            thread_spec = "M6-1.0"
-            pitch = 1.0
-        elif 7.8 <= diameter <= 8.2 or 9.8 <= diameter <= 10.2:
-            is_thread_candidate = True
-            thread_spec = "M10-1.5"
-            pitch = 1.5
-
-        if is_thread_candidate and length > diameter:
-            thread_op = MachiningOperation(
-                operation_id=self.operation_counter,
-                operation_name=f"Thread Turning {thread_spec}",
-                feature=turn_feature,
-                strategy=MachiningStrategy.THREAD_TURNING,
-                tool_type=ToolType.THREADING_TOOL,
-                tool_diameter=0.0,
-                cutting_speed=80,
-                feed_rate=pitch,
-                depth_of_cut=pitch * 0.6,
-                stepover=0,
-                number_of_passes=5,
-                estimated_time=1.5,
-                setup_required=1,
-                priority=18,
-                spindle_speed=self._calculate_spindle_speed(diameter, 80),
-                coolant="Flood",
-                notes=f"Single-point thread turning for {thread_spec}"
-            )
-            operations.append(thread_op)
-            self.operation_counter += 1
-
-            # Append Undercut/Thread Relief
-            undercut_op = MachiningOperation(
-                operation_id=self.operation_counter,
-                operation_name=f"Thread Relief Undercut",
-                feature=turn_feature,
-                strategy=MachiningStrategy.GROOVING,
-                tool_type=ToolType.GROOVING_TOOL,
-                tool_diameter=2.0, # 2mm grooving tool
-                cutting_speed=100,
-                feed_rate=0.05,
-                depth_of_cut=1.5,
-                stepover=0,
-                number_of_passes=1,
-                estimated_time=0.5,
-                setup_required=1,
-                priority=17,
-                spindle_speed=self._calculate_spindle_speed(diameter, 100),
-                coolant="Flood",
-                notes="Undercut at shoulder for thread clearance"
-            )
-            operations.append(undercut_op)
-            self.operation_counter += 1
-
-        # Heuristic: Chamfering (Standard for most turned ends)
-        chamfer_op = MachiningOperation(
-            operation_id=self.operation_counter,
-            operation_name=f"Turn Edge Chamfer/Deburr",
-            feature=turn_feature,
-            strategy=MachiningStrategy.CHAMFERING,
-            tool_type=ToolType.BORING_BAR,
-            tool_diameter=0.0,
-            cutting_speed=150,
-            feed_rate=0.1,
-            depth_of_cut=0.5,
-            stepover=0,
-            number_of_passes=1,
-            estimated_time=0.3,
-            setup_required=1,
-            priority=19,
-            spindle_speed=self._calculate_spindle_speed(diameter, 150),
-            coolant="Flood",
-            notes="45-deg edge break"
-        )
-        operations.append(chamfer_op)
-        self.operation_counter += 1
-        
-        return operations
-
-    def generate_thread_operations(self, threaded_hole: AdvancedMachiningFeature) -> List[MachiningOperation]:
-        """Generate thread milling operations"""
-        operations = []
-        diameter = threaded_hole.diameter
-        depth = threaded_hole.depth
-        pitch = threaded_hole.thread_pitch
-        
-        # Pilot hole
-        pilot_diameter = diameter * 0.85
-        pilot_op = MachiningOperation(
-            operation_id=self.operation_counter,
-            operation_name=f"Drill Pilot for Thread {threaded_hole.thread_type}",
-            feature=threaded_hole,
-            strategy=MachiningStrategy.DRILLING,
-            tool_type=ToolType.DRILL,
-            tool_diameter=round(pilot_diameter, 3),
-            cutting_speed=80,
-            feed_rate=150,
-            depth_of_cut=depth,
-            stepover=0,
-            number_of_passes=1,
-            estimated_time=2.0,
-            setup_required=1,
-            priority=15,
-            spindle_speed=self._calculate_spindle_speed(pilot_diameter, 80),
-            coolant="Flood"
-        )
-        operations.append(pilot_op)
-        self.operation_counter += 1
-        
-        # Thread milling
-        thread_mill_dia = pitch * 0.8
-        thread_op = MachiningOperation(
-            operation_id=self.operation_counter,
-            operation_name=f"Thread Mill {threaded_hole.thread_type}",
-            feature=threaded_hole,
-            strategy=MachiningStrategy.THREAD_MILLING,
-            tool_type=ToolType.THREAD_MILL,
-            tool_diameter=round(thread_mill_dia, 3),
-            cutting_speed=60,
-            feed_rate=pitch * self._calculate_spindle_speed(thread_mill_dia, 60) / 60,
-            depth_of_cut=pitch,
-            stepover=0,
-            number_of_passes=int(depth / (pitch if pitch > 0 else 1)),
-            estimated_time=4.0,
-            setup_required=1,
-            priority=16,
-            spindle_speed=self._calculate_spindle_speed(thread_mill_dia, 60),
-            coolant="Mist",
-            notes=f"Helical interpolation, pitch={pitch}mm"
-        )
-        operations.append(thread_op)
-        self.operation_counter += 1
-        
-        return operations
-    def generate_all_advanced_operations(self) -> List[MachiningOperation]:
-        """Generate operations for all advanced features"""
-        self.operations = []
-        
-        for feature in self.features:
-            if hasattr(feature, 'feature_type'):
-                feat_type = feature.feature_type
-                
-                # Handle Turning Features
-                if feat_type == AdvancedFeatureType.BOSS_CIRCULAR:
-                    self.operations.extend(self.generate_turning_operations(feature))
-                
-                # Handle Threaded Features
-                elif feat_type == AdvancedFeatureType.HOLE_THREADED:
-                    self.operations.extend(self.generate_thread_operations(feature))
-                
-                # Standard Features
-                elif feat_type in [FeatureType.HOLE_THROUGH, FeatureType.HOLE_BLIND]:
-                    self.operations.extend(self.generate_hole_operations(feature))
-                elif feat_type in [FeatureType.POCKET_RECTANGULAR, FeatureType.POCKET_CIRCULAR]:
-                    self.operations.extend(self.generate_pocket_operations(feature))
-                elif feat_type == FeatureType.FACE_PLANAR:
-                    self.operations.extend(self.generate_face_operations(feature))
-        
-        self.operations.sort(key=lambda x: x.priority)
-        return self.operations
-
-
-class AdvancedMachiningProcessPlanner:
-    """Advanced FBM planner"""
-    
-    def __init__(self, filepath: str):
-        self.filepath = filepath
-        self.recognizer = AdvancedFeatureRecognitionEngine(filepath)
-        self.features = []
-        self.operations = []
-        self.patterns = []
-        
-    def process(self) -> Dict:
-        """Run advanced FBM process with operation grouping"""
-        print("="*80)
-        print("ADVANCED FBM SYSTEM")
-        print("="*80)
-        
-        print("\nRecognizing features...")
-        self.features = self.recognizer.recognize_all_advanced_features()
-        self.patterns = self.recognizer.detected_patterns
-        print(f"Found {len(self.features)} features, {len(self.patterns)} patterns")
-        
-        print("\nGenerating toolpaths...")
-        generator = AdvancedToolpathGenerator(self.features)
-        raw_operations = generator.generate_all_advanced_operations()
-        print(f"Generated {len(raw_operations)} raw operations")
-        
-        # AGGREGATION LOGIC: Group identical operations
-        # Key: (strategy, tool_type, tool_diameter, depth_of_cut)
-        grouped_ops = {}
-        for op in raw_operations:
-            # Round diameter for grouping key
-            key = (
-                op.strategy, 
-                op.tool_type, 
-                round(op.tool_diameter, 2), 
-                round(op.depth_of_cut, 2)
-            )
-            if key not in grouped_ops:
-                grouped_ops[key] = {
-                    'op': op,
-                    'count': 1,
-                    'total_time': op.estimated_time,
-                    'feature_ids': [op.feature.feature_id]
-                }
-            else:
-                grouped_ops[key]['count'] += 1
-                grouped_ops[key]['total_time'] += op.estimated_time
-                grouped_ops[key]['feature_ids'].append(op.feature.feature_id)
-        
-        # Create final operation list from grouped data
-        self.operations = []
-        has_turning = any(op.strategy in [MachiningStrategy.ROUGHING, MachiningStrategy.FINISHING] and op.tool_type == ToolType.BORING_BAR for op in raw_operations)
-        max_diameter = 0.0
-        
-        for i, (key, data) in enumerate(grouped_ops.items()):
-            op = data['op']
-            count = data['count']
-            
-            if has_turning and op.tool_type == ToolType.BORING_BAR and op.tool_diameter > max_diameter:
-                max_diameter = op.tool_diameter
-
-            # If multiple features, update name to reflect grouping
-            new_name = op.operation_name
-            if count > 1:
-                if "Drill" in new_name:
-                    new_name = f"Drill {count}x {round(op.tool_diameter, 2)}mm Holes"
-                else:
-                    new_name = f"{op.operation_name} ({count} features)"
-            
-            # Contextual Renaming: Rectangular Pocket on a turned part is usually a slotted drive
-            if has_turning and "Rectangular Pocket" in new_name:
-                new_name = new_name.replace("Rectangular Pocket", "Slotted Drive (Live Tooling)")
-
-            # Update operation properties
-            op.operation_id = len(self.operations) + 1
-            op.operation_name = new_name
-            op.estimated_time = round(data['total_time'], 2)
-            op.notes = f"Grouped {count} identical features. " + op.notes if count > 1 else op.notes
-            
-            self.operations.append(op)
-            
-        # Add Parting/Cut-off if it's a turned part
-        if has_turning:
-            parting_op = MachiningOperation(
-                operation_id=len(self.operations) + 1,
-                operation_name=f"Parting / Cut-off (from Ø{round(max_diameter, 2)}mm bar)",
-                feature=AdvancedMachiningFeature(
-                    feature_id=999,
-                    feature_type=AdvancedFeatureType.FACE_PLANAR,
-                    geometry={},
-                ),
-                strategy=MachiningStrategy.PARTING,
-                tool_type=ToolType.PARTING_TOOL,
-                tool_diameter=2.0,
-                cutting_speed=80,
-                feed_rate=0.05,
-                depth_of_cut=max_diameter / 2,
-                stepover=0,
-                number_of_passes=1,
-                estimated_time=0.5,
-                setup_required=1,
-                priority=99, # Always last
-                spindle_speed=800, # Approx for parting
-                coolant="Flood",
-                notes="Final cut to separate from bar stock"
-            )
-            self.operations.append(parting_op)
-            
-        print(f"Aggregated into {len(self.operations)} process steps")
-        
-        total_time = sum(op.estimated_time for op in self.operations)
-        setups = set(op.setup_required for op in self.operations)
-        
-        # Calculate overall geometric metrics
-        metrics = self.recognizer.get_overall_metrics()
-        
-        return {
-            'features': self.features,
-            'operations': self.operations,
-            'patterns': self.patterns,
-            'summary': {
-                'total_features': len(self.features),
-                'total_operations': len(self.operations),
-                'raw_operation_count': len(raw_operations),
-                'total_patterns': len(self.patterns),
-                'estimated_total_time_minutes': round(total_time, 2),
-                'estimated_total_time_hours': round(total_time / 60, 2),
-                'number_of_setups': len(setups),
-                'total_volume_cm3': metrics['total_volume_cm3'],
-                'bbox_mm': metrics['bbox_mm'],
-                'surface_area_cm2': metrics['surface_area_cm2']
-            }
-        }
-
-
-if __name__ == "__main__":
-    import sys
-    
-    filepath = sys.argv[1] if len(sys.argv) > 1 else "sample_part.step"
-    
-    try:
-        planner = AdvancedMachiningProcessPlanner(filepath)
-        result = planner.process()
-        
-        print("\n" + "="*80)
-        print("COMPLETE!")
-        print(f"✓ {result['summary']['total_features']} features")  
-        print(f"✓ {result['summary']['total_patterns']} patterns")
-        print(f"✓ {result['summary']['total_operations']} operations")
-        print("="*80)
-        
-    except Exception as e:
-        print(f"ERROR: {e}")
-        import traceback
-        traceback.print_exc()
 
     # Additional Advanced Feature Detection Methods
     
@@ -1297,4 +908,407 @@ if __name__ == "__main__":
         # keyways.append(feature)
         
         return keyways
+
+
+class AdvancedToolpathGenerator(ToolpathGenerator):
+    """Enhanced toolpath generation with advanced strategies including Turning"""
+    
+    def __init__(self, features: List[AdvancedMachiningFeature]):
+        # Convert features list to base type for parent init
+        super().__init__(features)
+        self.material = "Aluminum"  # Default
+        
+    def generate_turning_operations(self, turn_feature: AdvancedMachiningFeature) -> List[MachiningOperation]:
+        """Generate turning operations for external cylindrical features"""
+        operations = []
+        diameter = turn_feature.diameter
+        length = turn_feature.depth # depth represents length for turned features
+        
+        # 1. OD Roughing
+        rough_op = MachiningOperation(
+            operation_id=self.operation_counter,
+            operation_name=f"Turn Roughing Ø{round(diameter, 2)}mm x {round(length, 2)}mm",
+            feature=turn_feature,
+            strategy=MachiningStrategy.ROUGHING,
+            tool_type=ToolType.BORING_BAR, # Using generic turning tool indicator
+            tool_diameter=round(diameter, 3),
+            cutting_speed=120,
+            feed_rate=0.25, # mm/rev for turning
+            depth_of_cut=2.0,
+            stepover=0,
+            number_of_passes=3,
+            estimated_time=1.5,
+            setup_required=1,
+            priority=5, # Turning usually happens early
+            spindle_speed=self._calculate_spindle_speed(diameter, 120),
+            coolant="Flood",
+            notes="Outer diameter roughing cycle"
+        )
+        operations.append(rough_op)
+        self.operation_counter += 1
+        
+        # 2. OD Finishing
+        finish_op = MachiningOperation(
+            operation_id=self.operation_counter,
+            operation_name=f"Turn Finishing Ø{round(diameter, 2)}mm",
+            feature=turn_feature,
+            strategy=MachiningStrategy.FINISHING,
+            tool_type=ToolType.BORING_BAR,
+            tool_diameter=round(diameter, 3),
+            cutting_speed=180,
+            feed_rate=0.1,
+            depth_of_cut=0.5,
+            stepover=0,
+            number_of_passes=1,
+            estimated_time=1.0,
+            setup_required=1,
+            priority=6,
+            spindle_speed=self._calculate_spindle_speed(diameter, 180),
+            coolant="Flood",
+            notes="Outer diameter finishing for surface quality"
+        )
+        operations.append(finish_op)
+        self.operation_counter += 1
+
+        # Heuristic: Threading
+        # Standard metric threads approx minor diameters: M4(~3.1), M5(~4.0), M6(~4.8), M8(~6.2-6.5), M10(~8.0), M12(~9.8)
+        # Standard metric threads approx major diameters: 4, 5, 6, 8, 10, 12
+        is_thread_candidate = False
+        thread_spec = ""
+        pitch = 1.0
+        
+        if 6.0 <= diameter <= 6.3 or 7.8 <= diameter <= 8.2:
+            is_thread_candidate = True
+            thread_spec = "M8-1.25"
+            pitch = 1.25
+        elif 4.6 <= diameter <= 4.9 or 5.8 <= diameter <= 6.2:
+            is_thread_candidate = True
+            thread_spec = "M6-1.0"
+            pitch = 1.0
+        elif 7.8 <= diameter <= 8.2 or 9.8 <= diameter <= 10.2:
+            is_thread_candidate = True
+            thread_spec = "M10-1.5"
+            pitch = 1.5
+
+        if is_thread_candidate and length > diameter:
+            thread_op = MachiningOperation(
+                operation_id=self.operation_counter,
+                operation_name=f"Thread Turning {thread_spec}",
+                feature=turn_feature,
+                strategy=MachiningStrategy.THREAD_TURNING,
+                tool_type=ToolType.THREADING_TOOL,
+                tool_diameter=0.0,
+                cutting_speed=80,
+                feed_rate=pitch,
+                depth_of_cut=pitch * 0.6,
+                stepover=0,
+                number_of_passes=5,
+                estimated_time=1.5,
+                setup_required=1,
+                priority=18,
+                spindle_speed=self._calculate_spindle_speed(diameter, 80),
+                coolant="Flood",
+                notes=f"Single-point thread turning for {thread_spec}"
+            )
+            operations.append(thread_op)
+            self.operation_counter += 1
+
+            # Append Undercut/Thread Relief
+            undercut_op = MachiningOperation(
+                operation_id=self.operation_counter,
+                operation_name=f"Thread Relief Undercut",
+                feature=turn_feature,
+                strategy=MachiningStrategy.GROOVING,
+                tool_type=ToolType.GROOVING_TOOL,
+                tool_diameter=2.0, # 2mm grooving tool
+                cutting_speed=100,
+                feed_rate=0.05,
+                depth_of_cut=1.5,
+                stepover=0,
+                number_of_passes=1,
+                estimated_time=0.5,
+                setup_required=1,
+                priority=17,
+                spindle_speed=self._calculate_spindle_speed(diameter, 100),
+                coolant="Flood",
+                notes="Undercut at shoulder for thread clearance"
+            )
+            operations.append(undercut_op)
+            self.operation_counter += 1
+
+        # Heuristic: Chamfering (Standard for most turned ends)
+        chamfer_op = MachiningOperation(
+            operation_id=self.operation_counter,
+            operation_name=f"Turn Edge Chamfer/Deburr",
+            feature=turn_feature,
+            strategy=MachiningStrategy.CHAMFERING,
+            tool_type=ToolType.BORING_BAR,
+            tool_diameter=0.0,
+            cutting_speed=150,
+            feed_rate=0.1,
+            depth_of_cut=0.5,
+            stepover=0,
+            number_of_passes=1,
+            estimated_time=0.3,
+            setup_required=1,
+            priority=19,
+            spindle_speed=self._calculate_spindle_speed(diameter, 150),
+            coolant="Flood",
+            notes="45-deg edge break"
+        )
+        operations.append(chamfer_op)
+        self.operation_counter += 1
+        
+        return operations
+
+    def generate_thread_operations(self, threaded_hole: AdvancedMachiningFeature) -> List[MachiningOperation]:
+        """Generate thread milling operations"""
+        operations = []
+        diameter = threaded_hole.diameter
+        depth = threaded_hole.depth
+        pitch = threaded_hole.thread_pitch
+        
+        # Pilot hole
+        pilot_diameter = diameter * 0.85
+        pilot_op = MachiningOperation(
+            operation_id=self.operation_counter,
+            operation_name=f"Drill Pilot for Thread {threaded_hole.thread_type}",
+            feature=threaded_hole,
+            strategy=MachiningStrategy.DRILLING,
+            tool_type=ToolType.DRILL,
+            tool_diameter=round(pilot_diameter, 3),
+            cutting_speed=80,
+            feed_rate=150,
+            depth_of_cut=depth,
+            stepover=0,
+            number_of_passes=1,
+            estimated_time=2.0,
+            setup_required=1,
+            priority=15,
+            spindle_speed=self._calculate_spindle_speed(pilot_diameter, 80),
+            coolant="Flood"
+        )
+        operations.append(pilot_op)
+        self.operation_counter += 1
+        
+        # Thread milling
+        thread_mill_dia = pitch * 0.8
+        thread_op = MachiningOperation(
+            operation_id=self.operation_counter,
+            operation_name=f"Thread Mill {threaded_hole.thread_type}",
+            feature=threaded_hole,
+            strategy=MachiningStrategy.THREAD_MILLING,
+            tool_type=ToolType.THREAD_MILL,
+            tool_diameter=round(thread_mill_dia, 3),
+            cutting_speed=60,
+            feed_rate=pitch * self._calculate_spindle_speed(thread_mill_dia, 60) / 60,
+            depth_of_cut=pitch,
+            stepover=0,
+            number_of_passes=int(depth / (pitch if pitch > 0 else 1)),
+            estimated_time=4.0,
+            setup_required=1,
+            priority=16,
+            spindle_speed=self._calculate_spindle_speed(thread_mill_dia, 60),
+            coolant="Mist",
+            notes=f"Helical interpolation, pitch={pitch}mm"
+        )
+        operations.append(thread_op)
+        self.operation_counter += 1
+        
+        return operations
+    def generate_all_advanced_operations(self) -> List[MachiningOperation]:
+        """Generate operations for all advanced features"""
+        self.operations = []
+        
+        for feature in self.features:
+            if hasattr(feature, 'feature_type'):
+                feat_type = feature.feature_type
+                
+                # Handle Turning Features
+                if feat_type == AdvancedFeatureType.BOSS_CIRCULAR:
+                    self.operations.extend(self.generate_turning_operations(feature))
+                
+                # Handle Threaded Features
+                elif feat_type == AdvancedFeatureType.HOLE_THREADED:
+                    self.operations.extend(self.generate_thread_operations(feature))
+                
+                # Standard & Advanced Features
+                elif feat_type in [
+                    FeatureType.HOLE_THROUGH,
+                    FeatureType.HOLE_BLIND,
+                    AdvancedFeatureType.HOLE_COUNTERBORE,
+                    AdvancedFeatureType.HOLE_COUNTERSINK,
+                ]:
+                    self.operations.extend(self.generate_hole_operations(feature))
+                elif feat_type in [
+                    FeatureType.POCKET_RECTANGULAR,
+                    FeatureType.POCKET_CIRCULAR,
+                    FeatureType.POCKET_IRREGULAR,
+                    FeatureType.SLOT,
+                    AdvancedFeatureType.T_SLOT,
+                    AdvancedFeatureType.BOSS_RECTANGULAR,
+                ]:
+                    self.operations.extend(self.generate_pocket_operations(feature))
+                elif feat_type == FeatureType.FACE_PLANAR:
+                    self.operations.extend(self.generate_face_operations(feature))
+        
+        self.operations.sort(key=lambda x: x.priority)
+        return self.operations
+
+
+class AdvancedMachiningProcessPlanner:
+    """Advanced FBM planner"""
+    
+    def __init__(self, filepath: str):
+        self.filepath = filepath
+        self.recognizer = AdvancedFeatureRecognitionEngine(filepath)
+        self.features = []
+        self.operations = []
+        self.patterns = []
+        
+    def process(self) -> Dict:
+        """Run advanced FBM process with operation grouping"""
+        print("="*80)
+        print("ADVANCED FBM SYSTEM")
+        print("="*80)
+        
+        print("\nRecognizing features...")
+        self.features = self.recognizer.recognize_all_advanced_features()
+        self.patterns = self.recognizer.detected_patterns
+        print(f"Found {len(self.features)} features, {len(self.patterns)} patterns")
+        
+        print("\nGenerating toolpaths...")
+        generator = AdvancedToolpathGenerator(self.features)
+        raw_operations = generator.generate_all_advanced_operations()
+        print(f"Generated {len(raw_operations)} raw operations")
+        
+        # AGGREGATION LOGIC: Group identical operations
+        # Key: (strategy, tool_type, tool_diameter, depth_of_cut)
+        grouped_ops = {}
+        for op in raw_operations:
+            # Round diameter for grouping key
+            key = (
+                op.strategy, 
+                op.tool_type, 
+                round(op.tool_diameter, 2), 
+                round(op.depth_of_cut, 2)
+            )
+            if key not in grouped_ops:
+                grouped_ops[key] = {
+                    'op': op,
+                    'count': 1,
+                    'total_time': op.estimated_time,
+                    'feature_ids': [op.feature.feature_id]
+                }
+            else:
+                grouped_ops[key]['count'] += 1
+                grouped_ops[key]['total_time'] += op.estimated_time
+                grouped_ops[key]['feature_ids'].append(op.feature.feature_id)
+        
+        # Create final operation list from grouped data
+        self.operations = []
+        has_turning = any(op.strategy in [MachiningStrategy.ROUGHING, MachiningStrategy.FINISHING] and op.tool_type == ToolType.BORING_BAR for op in raw_operations)
+        max_diameter = 0.0
+        
+        for i, (key, data) in enumerate(grouped_ops.items()):
+            op = data['op']
+            count = data['count']
+            
+            if has_turning and op.tool_type == ToolType.BORING_BAR and op.tool_diameter > max_diameter:
+                max_diameter = op.tool_diameter
+
+            # If multiple features, update name to reflect grouping
+            new_name = op.operation_name
+            if count > 1:
+                if "Drill" in new_name:
+                    new_name = f"Drill {count}x {round(op.tool_diameter, 2)}mm Holes"
+                else:
+                    new_name = f"{op.operation_name} ({count} features)"
+            
+            # Contextual Renaming: Rectangular Pocket on a turned part is usually a slotted drive
+            if has_turning and "Rectangular Pocket" in new_name:
+                new_name = new_name.replace("Rectangular Pocket", "Slotted Drive (Live Tooling)")
+
+            # Update operation properties
+            op.operation_id = len(self.operations) + 1
+            op.operation_name = new_name
+            op.estimated_time = round(data['total_time'], 2)
+            op.notes = f"Grouped {count} identical features. " + op.notes if count > 1 else op.notes
+            
+            self.operations.append(op)
+            
+        # Add Parting/Cut-off if it's a turned part
+        if has_turning:
+            parting_op = MachiningOperation(
+                operation_id=len(self.operations) + 1,
+                operation_name=f"Parting / Cut-off (from Ø{round(max_diameter, 2)}mm bar)",
+                feature=AdvancedMachiningFeature(
+                    feature_id=999,
+                    feature_type=AdvancedFeatureType.FACE_PLANAR,
+                    geometry={},
+                ),
+                strategy=MachiningStrategy.PARTING,
+                tool_type=ToolType.PARTING_TOOL,
+                tool_diameter=2.0,
+                cutting_speed=80,
+                feed_rate=0.05,
+                depth_of_cut=max_diameter / 2,
+                stepover=0,
+                number_of_passes=1,
+                estimated_time=0.5,
+                setup_required=1,
+                priority=99, # Always last
+                spindle_speed=800, # Approx for parting
+                coolant="Flood",
+                notes="Final cut to separate from bar stock"
+            )
+            self.operations.append(parting_op)
+            
+        print(f"Aggregated into {len(self.operations)} process steps")
+        
+        total_time = sum(op.estimated_time for op in self.operations)
+        setups = set(op.setup_required for op in self.operations)
+        
+        # Calculate overall geometric metrics
+        metrics = self.recognizer.get_overall_metrics()
+        
+        return {
+            'features': self.features,
+            'operations': self.operations,
+            'patterns': self.patterns,
+            'summary': {
+                'total_features': len(self.features),
+                'total_operations': len(self.operations),
+                'raw_operation_count': len(raw_operations),
+                'total_patterns': len(self.patterns),
+                'estimated_total_time_minutes': round(total_time, 2),
+                'estimated_total_time_hours': round(total_time / 60, 2),
+                'number_of_setups': len(setups),
+                'total_volume_cm3': metrics['total_volume_cm3'],
+                'bbox_mm': metrics['bbox_mm'],
+                'surface_area_cm2': metrics['surface_area_cm2']
+            }
+        }
+
+
+if __name__ == "__main__":
+    import sys
+    
+    filepath = sys.argv[1] if len(sys.argv) > 1 else "sample_part.step"
+    
+    try:
+        planner = AdvancedMachiningProcessPlanner(filepath)
+        result = planner.process()
+        
+        print("\n" + "="*80)
+        print("COMPLETE!")
+        print(f"✓ {result['summary']['total_features']} features")  
+        print(f"✓ {result['summary']['total_patterns']} patterns")
+        print(f"✓ {result['summary']['total_operations']} operations")
+        print("="*80)
+        
+    except Exception as e:
+        print(f"ERROR: {e}")
+        import traceback
+        traceback.print_exc()
 

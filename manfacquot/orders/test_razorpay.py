@@ -52,6 +52,8 @@ class RazorpayIntegrationTests(APITestCase):
         # Mock verification success (no exception raised)
         mock_client_instance = MagicMock()
         mock_razorpay_client.return_value = mock_client_instance
+        self.order.razorpay_order_id = 'order_rp_123'
+        self.order.save(update_fields=['razorpay_order_id'])
         
         data = {
             'razorpay_payment_id': 'pay_123',

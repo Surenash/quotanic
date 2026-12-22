@@ -4,20 +4,16 @@ from .models import User, UserRole, Manufacturer # Added Manufacturer import
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError # Renamed to avoid clash
 
-class UserSerializer(serializers.ModelSerializer):
-    # Make role human-readable for GET, but allow setting by enum value for POST/PUT
-    role = serializers.ChoiceField(choices=UserRole.choices, source='get_role_display', read_only=True)
-    role_write = serializers.ChoiceField(choices=UserRole.choices, write_only=True, source='role')
-
-    class Meta:
-        model = User
-        fields = ['id', 'email', 'company_name', 'role', 'role_write', 'created_at', 'updated_at']
-        read_only_fields = ['id', 'created_at', 'updated_at', 'role']
-
 class UserRegistrationSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True, required=True, validators=[validate_password])
     password2 = serializers.CharField(write_only=True, required=True, label="Confirm password")
-    role = serializers.ChoiceField(choices=UserRole.choices, required=True)
+    role = serializers.ChoiceField(
+        choices=[
+            (UserRole.CUSTOMER, 'Customer'),
+            (UserRole.MANUFACTURER, 'Manufacturer'),
+        ],
+        required=True,
+    )
 
     class Meta:
         model = User
@@ -357,33 +353,29 @@ class ManufacturerPublicSerializer(serializers.ModelSerializer):
 
 # Modify UserSerializer to include manufacturer profile if user is a manufacturer
 class UserSerializer(serializers.ModelSerializer):
-    role_display = serializers.CharField(source='get_role_display', read_only=True) # Renamed from 'role' to avoid clash
-    role = serializers.ChoiceField(choices=UserRole.choices, write_only=True) # Kept 'role' for writing
+    role_display = serializers.CharField(source='get_role_display', read_only=True)
+    role = serializers.CharField(read_only=True)
     manufacturer_profile = ManufacturerProfileSerializer(read_only=True, required=False)
-    company_name = serializers.CharField(required=False, allow_blank=True) # Ensure it's explicitly included
+    company_name = serializers.CharField(required=False, allow_blank=True)
 
     class Meta:
         model = User
         fields = [
             'id', 'email', 'company_name',
-            'role', 'role_display', # Use 'role' for write, 'role_display' for read
+            'role', 'role_display',
             'manufacturer_profile',
             'created_at', 'updated_at', 'is_active', 'is_staff'
         ]
-        read_only_fields = ['id', 'created_at', 'updated_at', 'role_display', 'manufacturer_profile', 'is_active', 'is_staff']
+        read_only_fields = ['id', 'email', 'created_at', 'updated_at', 'role', 'role_display', 'manufacturer_profile', 'is_active', 'is_staff']
 
     def to_representation(self, instance):
         """
-        Customize representation to conditionally show 'role' or 'role_display'.
-        And ensure 'role' (writable field) is not in output.
+        Customize representation to return lowercase role value and omit
+        manufacturer_profile for non-manufacturers.
         """
         ret = super().to_representation(instance)
-        # Return actual role value (lowercase) instead of display value
-        ret['role'] = instance.role  # Returns 'customer' or 'manufacturer'
-        if 'role_write' in ret: # remove the write only field if it was included
-            del ret['role_write']
+        ret['role'] = instance.role
 
-        # If user is not a manufacturer, remove manufacturer_profile
         if instance.role != UserRole.MANUFACTURER or not hasattr(instance, 'manufacturer_profile'):
             ret.pop('manufacturer_profile', None)
         return ret

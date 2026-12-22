@@ -19,8 +19,10 @@ class UserRegistrationView(generics.CreateAPIView):
     permission_classes = [AllowAny] # Anyone can register
 
     def create(self, request, *args, **kwargs):
-        # Log the incoming registration request
-        logger.info(f"Registration attempt - Request data: {request.data}")
+        # Log sanitized registration attempt (never log passwords)
+        reg_email = request.data.get('email', 'unknown') if isinstance(request.data, dict) else 'unknown'
+        reg_role = request.data.get('role', 'unknown') if isinstance(request.data, dict) else 'unknown'
+        logger.info("Registration attempt - email=%s role=%s", reg_email, reg_role)
         
         serializer = self.get_serializer(data=request.data)
         if serializer.is_valid():

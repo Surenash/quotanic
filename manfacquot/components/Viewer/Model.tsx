@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { useLoader, useFrame } from '@react-three/fiber';
 import { Center, useGLTF } from '@react-three/drei';
 import * as THREE from 'three';
@@ -11,6 +11,27 @@ interface ModelComponentProps {
   viewportMode: 'solid' | 'wireframe';
   materialOverride: { color: string, isOverride: boolean };
 }
+
+const disposeObject3D = (root: THREE.Object3D | null | undefined) => {
+  if (!root) return;
+  root.traverse((child: any) => {
+    if (child.geometry) {
+      child.geometry.dispose();
+    }
+    const materials = Array.isArray(child.material) ? child.material : [child.material];
+    materials.forEach((mat: any) => {
+      if (!mat) return;
+      Object.values(mat).forEach((val: any) => {
+        if (val && typeof val.dispose === 'function' && val.isTexture) {
+          val.dispose();
+        }
+      });
+      if (typeof mat.dispose === 'function') {
+        mat.dispose();
+      }
+    });
+  });
+};
 
 const applyMaterialSettings = (obj: any, mode: string, override: any) => {
   obj.traverse((child: any) => {
@@ -33,6 +54,13 @@ const STLModel: React.FC<ModelComponentProps> = ({ url, viewportMode, materialOv
     loader.setCrossOrigin('anonymous');
   });
   const materialRef = useRef<THREE.MeshStandardMaterial>(null);
+
+  useEffect(() => {
+    return () => {
+      geometry.dispose();
+      materialRef.current?.dispose();
+    };
+  }, [geometry]);
 
   useFrame(() => {
     if (materialRef.current) {
@@ -57,6 +85,11 @@ const OBJModel: React.FC<ModelComponentProps> = ({ url, viewportMode, materialOv
   const model = useLoader(OBJLoader, url, (loader) => {
     loader.setCrossOrigin('anonymous');
   });
+  useEffect(() => {
+    return () => {
+      disposeObject3D(model);
+    };
+  }, [model]);
   useFrame(() => applyMaterialSettings(model, viewportMode, materialOverride));
   return <primitive object={model} />;
 };
@@ -66,6 +99,12 @@ const GLTFModel: React.FC<ModelComponentProps> = ({ url, viewportMode, materialO
   const { scene } = useGLTF(url, undefined, undefined, (loader: any) => {
     loader.setCrossOrigin('anonymous');
   });
+  useEffect(() => {
+    return () => {
+      disposeObject3D(scene);
+      useGLTF.clear(url);
+    };
+  }, [scene, url]);
   useFrame(() => applyMaterialSettings(scene, viewportMode, materialOverride));
   return <primitive object={scene} />;
 };

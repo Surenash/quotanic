@@ -10,7 +10,24 @@ from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 # from accounts.models import UserRole # If needed for role checks, though IsAuthenticated is primary here
 
+import os
+from pathlib import Path
+from django.db.models import Q
+from rest_framework import permissions as drf_permissions
+
 logger = logging.getLogger(__name__)
+
+ALLOWED_CAD_EXTENSIONS = {'stl', 'obj', 'step', 'stp', 'iges', 'igs'}
+
+
+def _can_read_fbm_design(user, design):
+    """Allow staff, design owner, or manufacturers (for non-internal designs)."""
+    return bool(
+        user.is_staff
+        or design.customer == user
+        or (getattr(user, 'role', None) == UserRole.MANUFACTURER and not design.is_internal)
+    )
+
 
 class DesignUploadURLView(APIView):
     """
@@ -21,14 +38,6 @@ class DesignUploadURLView(APIView):
     """
     permission_classes = [IsAuthenticated] # Only authenticated users (customers) can get an upload URL
 
-    # Optional: Add role check if only 'customer' role should upload
-    # def check_permissions(self, request):
-    #     super().check_permissions(request)
-    #     if request.user.role != UserRole.CUSTOMER:
-    #         self.permission_denied(
-    #             request, message="Only customers can upload designs."
-    #         )
-
     def post(self, request, *args, **kwargs):
         file_name = request.data.get('fileName')
         file_type = request.data.get('fileType') # e.g., 'model/stl', 'application/step'
@@ -36,9 +45,15 @@ class DesignUploadURLView(APIView):
         if not file_name:
             return Response({"error": "fileName is required."}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Sanitize file_name to prevent issues
-        original_file_name_parts = file_name.split('.')
-        file_extension = original_file_name_parts[-1] if len(original_file_name_parts) > 1 else ''
+        # Sanitize file_name and enforce CAD extension allowlist
+        safe_name = os.path.basename(str(file_name).replace('\\', '/'))
+        _, ext_with_dot = os.path.splitext(safe_name)
+        file_extension = ext_with_dot.lstrip('.').lower()
+        if file_extension not in ALLOWED_CAD_EXTENSIONS:
+            return Response(
+                {"error": f"Unsupported file extension '.{file_extension}'. Allowed: {', '.join(sorted(ALLOWED_CAD_EXTENSIONS))}."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
         # Create a unique file key
         s3_object_name = f"{settings.AWS_S3_DESIGNS_UPLOAD_PREFIX.strip('/')}/{request.user.id}/{uuid.uuid4()}.{file_extension}"
@@ -49,7 +64,7 @@ class DesignUploadURLView(APIView):
             return Response({
                 'upload_url': f'/api/designs/upload-local/',  # Will be handled by a new view
                 's3_file_key': s3_object_name,  # Keep same naming convention
-                'file_name': file_name,
+                'file_name': safe_name,
                 'use_local': True
             }, status=status.HTTP_200_OK)
 
@@ -99,18 +114,25 @@ from accounts.models import UserRole # For permission check
 
 class IsOwnerOrAdmin(IsAuthenticated): # Or use DRF's IsAuthenticatedOrReadOnly for public GETs
     """
-    Custom permission to only allow design owners or admin users to access/edit.
-    For retrieve/update/delete. List might be different.
+    Custom permission to only allow design owners or admin users to edit/delete.
+    Manufacturers have read-only access to non-internal designs (plus their own).
     """
     def has_object_permission(self, request, view, obj):
         # Admin users can access anything
         if request.user and request.user.is_staff:
             return True
-        # Manufacturers can access designs to provide quotes
-        if request.user and request.user.role == 'manufacturer':
+        # Owner of the design has full access
+        if obj.customer == request.user:
             return True
-        # Owner of the design can access
-        return obj.customer == request.user
+        # Manufacturers have read-only access to non-internal designs
+        if (
+            request.user
+            and request.user.role == UserRole.MANUFACTURER
+            and request.method in drf_permissions.SAFE_METHODS
+            and not obj.is_internal
+        ):
+            return True
+        return False
 
 class IsCustomerUser(IsAuthenticated):
     """
@@ -140,10 +162,6 @@ class DesignListCreateView(generics.ListCreateAPIView):
         """
         user = self.request.user
         if user.is_authenticated:
-            # Further check if user is customer, though IsCustomerUser permission handles this.
-            # If admin/staff should see all, add logic here:
-            # if user.is_staff:
-            #     return Design.objects.all()
             return Design.objects.filter(customer=user)
         return Design.objects.none() # Should not happen due to IsAuthenticated
 
@@ -156,22 +174,23 @@ class DesignListCreateView(generics.ListCreateAPIView):
         # Handle local file storage
         if settings.USE_LOCAL_STORAGE and self.request.data.get('use_local_storage'):
             import base64
-            from pathlib import Path
             
             file_data = self.request.data.get('file_data')
-            file_name = self.request.data.get('file_name')
             s3_file_key = serializer.validated_data.get('s3_file_key')
             
             if file_data and s3_file_key:
                 # Decode base64 file data
-                # Format: "data:application/octet-stream;base64,..." or similar
                 if ',' in file_data:
                     file_data = file_data.split(',')[1]  # Remove data URL prefix
                 
                 file_bytes = base64.b64decode(file_data)
                 
-                # Create full path
-                file_path = Path(settings.MEDIA_ROOT) / s3_file_key
+                # Create full path and enforce MEDIA_ROOT containment
+                media_root = Path(settings.MEDIA_ROOT).resolve()
+                file_path = (media_root / s3_file_key).resolve()
+                if not file_path.is_relative_to(media_root):
+                    from rest_framework.exceptions import ValidationError
+                    raise ValidationError({"s3_file_key": "Invalid file path."})
                 file_path.parent.mkdir(parents=True, exist_ok=True)
                 
                 # Save file
@@ -189,7 +208,6 @@ class DesignDetailView(generics.RetrieveUpdateDestroyAPIView):
     PATCH /api/designs/{id} - Partially update a specific design.
     DELETE /api/designs/{id} - Delete a specific design.
     """
-    # queryset = Design.objects.all() # Initial queryset, will be filtered by get_queryset
     serializer_class = DesignSerializer
     permission_classes = [IsAuthenticated, IsOwnerOrAdmin] # IsOwnerOrAdmin handles object-level permission
     lookup_field = 'id' # Since Design model PK is 'id' (UUID)
@@ -197,17 +215,15 @@ class DesignDetailView(generics.RetrieveUpdateDestroyAPIView):
     def get_queryset(self):
         """
         Filter designs so that users can only see/affect their own designs,
-        unless they are manufacturers (who can see designs they need to quote) 
-        or staff/admin. 
+        unless they are manufacturers (read-only access to non-internal designs)
+        or staff/admin.
         """
         user = self.request.user
         if user.is_staff:
             return Design.objects.all() # Staff can see all designs
         
-        if user.role == 'manufacturer':
-            # For now, allow manufacturers to see all designs so they can quote.
-            # In a stricter system, you'd filter by those they've received requests for.
-            return Design.objects.all()
+        if user.role == UserRole.MANUFACTURER:
+            return Design.objects.filter(Q(is_internal=False) | Q(customer=user))
             
         # Customers can only see their own designs
         return Design.objects.filter(customer=user)
@@ -436,7 +452,7 @@ class FBMAnalysisView(APIView):
         design = get_object_or_404(Design, id=id)
         
         # Check permissions
-        if not (request.user.is_staff or design.customer == request.user):
+        if not _can_read_fbm_design(request.user, design):
             return Response(
                 {"error": "You do not have permission to access this design's FBM analysis."},
                 status=status.HTTP_403_FORBIDDEN
@@ -483,7 +499,7 @@ class FBMFeaturesView(APIView):
         design = get_object_or_404(Design, id=id)
         
         # Check permissions
-        if not (request.user.is_staff or design.customer == request.user):
+        if not _can_read_fbm_design(request.user, design):
             return Response(
                 {"error": "You do not have permission to access this design's features."},
                 status=status.HTTP_403_FORBIDDEN
@@ -525,7 +541,7 @@ class FBMOperationsView(APIView):
         design = get_object_or_404(Design, id=id)
         
         # Check permissions
-        if not (request.user.is_staff or design.customer == request.user):
+        if not _can_read_fbm_design(request.user, design):
             return Response(
                 {"error": "You do not have permission to access this design's operations."},
                 status=status.HTTP_403_FORBIDDEN
@@ -573,7 +589,7 @@ class FBMPatternsView(APIView):
         design = get_object_or_404(Design, id=id)
         
         # Check permissions
-        if not (request.user.is_staff or design.customer == request.user):
+        if not _can_read_fbm_design(request.user, design):
             return Response(
                 {"error": "You do not have permission to access this design's patterns."},
                 status=status.HTTP_403_FORBIDDEN
@@ -607,7 +623,7 @@ class FBMExportView(APIView):
         design = get_object_or_404(Design, id=id)
         
         # Check permissions
-        if not (request.user.is_staff or design.customer == request.user):
+        if not _can_read_fbm_design(request.user, design):
             return Response(
                 {"error": "You do not have permission to export this design's data."},
                 status=status.HTTP_403_FORBIDDEN
@@ -663,7 +679,7 @@ class FBMManufacturingIntelligenceView(APIView):
         design = get_object_or_404(Design, id=id)
         
         # Check permissions
-        if not (request.user.is_staff or design.customer == request.user):
+        if not _can_read_fbm_design(request.user, design):
             return Response(
                 {"error": "You do not have permission to access this design's intelligence report."},
                 status=status.HTTP_403_FORBIDDEN

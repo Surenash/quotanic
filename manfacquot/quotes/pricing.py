@@ -48,14 +48,14 @@ def calculate_quote_price(design: Design, manufacturer: Manufacturer) -> Pricing
 
     # --- 2. Material Validation & Costing ---
     design_material = design.material
-    selected_materials = capabilities.get('selected_materials', [])
+    selected_materials = capabilities.get('selected_materials') or capabilities.get('materials_supported', [])
     material_properties = pf.get('material_properties', {})
 
     # Check if manufacturer supports this material
     supported = False
     matched_mat_key = None
     for m in selected_materials:
-        if design_material.lower() in m.lower() or m.lower() in design_material.lower():
+        if m and (design_material.lower() in m.lower() or m.lower() in design_material.lower()):
             supported = True
             matched_mat_key = m
             break
@@ -76,6 +76,8 @@ def calculate_quote_price(design: Design, manufacturer: Manufacturer) -> Pricing
     mat_factors = pf.get('material_factors', {})
     scrap = Decimal(str(mat_factors.get('scrap_rate_percent', 0.05)))
     yield_rate = Decimal(str(mat_factors.get('yield_rate_percent', 0.95)))
+    if yield_rate <= 0:
+        yield_rate = Decimal("0.95")
     
     gross_mass_kg = (mass_kg / yield_rate) * (1 + scrap)
     material_cost_unit = gross_mass_kg * cost_per_kg
@@ -86,15 +88,24 @@ def calculate_quote_price(design: Design, manufacturer: Manufacturer) -> Pricing
         geometric_data, design_material, quantity
     )
     primary_process = requirements.get('primary_process')
-    details.calculation_details['ai_process_selected'] = str(primary_process)
+    primary_process_str = primary_process.value if hasattr(primary_process, 'value') else str(primary_process)
+    details.calculation_details['ai_process_selected'] = primary_process_str
 
     # Match Primary Process to Specific Machine Rate
-    machine_rates = pf.get('machining', {}).get('rates', {})
-    hourly_rate = Decimal("90.00") # Default fallback
+    machining_cfg = pf.get('machining', {})
+    machine_rates = machining_cfg.get('rates', {})
+    default_min_rate = machining_cfg.get('machining_rate_usd_min')
+    hourly_rate = Decimal(str(default_min_rate)) * Decimal("60") if default_min_rate is not None else Decimal("90.00")
     found_machine = "Standard CNC"
 
+    def _normalize_label(text):
+        return "".join(ch for ch in str(text).lower() if ch.isalnum())
+
+    process_tokens = [tok for tok in primary_process_str.lower().replace('-', '_').split('_') if tok]
+    norm_process = _normalize_label(primary_process_str)
     for m_name, m_rate in machine_rates.items():
-        if str(primary_process).lower() in m_name.lower() or m_name.lower() in str(primary_process).lower():
+        norm_name = _normalize_label(m_name)
+        if norm_process and (norm_process in norm_name or norm_name in norm_process or (process_tokens and all(tok in norm_name for tok in process_tokens))):
             hourly_rate = Decimal(str(m_rate)) * Decimal("60")
             found_machine = m_name
             break
@@ -119,20 +130,21 @@ def calculate_quote_price(design: Design, manufacturer: Manufacturer) -> Pricing
             total_estimated_min += t_min
             op_cost = (t_min / Decimal("60")) * hourly_rate
             
-            f_type = op.get('feature_type', op.get('operation_name', 'Machining'))
+            op_label = op.get('operation_name') or op.get('name', 'Step')
+            f_type = op.get('feature_type', op_label)
             f_id = str(op.get('feature_id', 'unknown'))
             
             if 'Thread' in f_type or 'Tap' in f_type: op_cost += Decimal("2.0")
             
             total_machining_cost += op_cost
             process_steps.append({
-                'step': op.get('operation_name', 'Step'),
+                'step': op_label,
                 'tool': op.get('tool_type', 'Tool') + (f" Ø{op.get('tool_diameter')}mm" if op.get('tool_diameter') else ""),
                 'time': f"{t_min:.1f} min",
                 'cost': f"${op_cost:.2f}"
             })
             if f_id not in ops_by_feat: ops_by_feat[f_id] = []
-            ops_by_feat[f_id].append(op.get('operation_name', 'Step'))
+            ops_by_feat[f_id].append(op_label)
 
         for fid, ops in ops_by_feat.items():
             fname = "Feature"
@@ -147,7 +159,9 @@ def calculate_quote_price(design: Design, manufacturer: Manufacturer) -> Pricing
         details.calculation_details['feature_sequences'] = json.dumps(feature_sequences)
     else:
         # Fallback to MRR
-        mrr = Decimal(str(pf.get('machining', {}).get('material_removal_rate_cm3_min', 20.0)))
+        mrr = Decimal(str(machining_cfg.get('material_removal_rate_cm3_min', 20.0)))
+        if mrr <= 0:
+            mrr = Decimal("20.0")
         removed_vol = max(Decimal("0.1"), stock_vol - Decimal(str(volume_cm3)))
         total_estimated_min = removed_vol / mrr
         run_cost_per_unit = (total_estimated_min / Decimal("60")) * hourly_rate
@@ -156,9 +170,11 @@ def calculate_quote_price(design: Design, manufacturer: Manufacturer) -> Pricing
     labor_factors = pf.get('labor', {})
     skilled_rate = Decimal(str(labor_factors.get('skilled_rate_hourly', 35.0)))
     efficiency = Decimal(str(labor_factors.get('efficiency_factor', 0.85)))
+    if efficiency <= 0:
+        efficiency = Decimal("0.85")
     
-    # Labor hours = (Machine Time * Ratio) + Setup/Handling
-    labor_hours = ((total_estimated_min / Decimal("60")) * Decimal("0.5")) + Decimal("0.5")
+    # Labor hours = (Machine Time * Ratio) + amortized Setup/Handling per unit
+    labor_hours = ((total_estimated_min / Decimal("60")) * Decimal("0.5")) + (Decimal("0.5") / Decimal(quantity))
     effective_labor_hours = labor_hours / efficiency
     labor_cost_per_unit = effective_labor_hours * skilled_rate
     details.calculation_details['labor_cost_per_unit'] = f"{labor_cost_per_unit:.2f} ({effective_labor_hours:.2f} hrs)"
@@ -170,7 +186,8 @@ def calculate_quote_price(design: Design, manufacturer: Manufacturer) -> Pricing
     
     selected_finishes = requirements.get('secondary_operations', [])
     for finish in selected_finishes:
-        rate_card = finishing_prices.get(finish)
+        finish_key = finish.value if hasattr(finish, 'value') else str(finish)
+        rate_card = finishing_prices.get(finish_key) or finishing_prices.get(finish)
         if rate_card:
             min_lot = Decimal(str(rate_card.get('min_lot_usd', 100.0)))
             sq_cm_rate = Decimal(str(rate_card.get('cost_sq_cm', 0.05)))

@@ -15,25 +15,63 @@ FBM_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'FBM')
 if FBM_DIR not in sys.path:
     sys.path.insert(0, FBM_DIR)
 
-# Import FBM modules
-try:
-    from FBM_advanced import (
-        AdvancedMachiningProcessPlanner,
-        AdvancedFeatureType,
-        AdvancedMachiningFeature,
-        MachiningOperation
-    )
-    from material_database import material_db, MaterialType
-    from tool_library import tool_library, ToolType
-    from cost_estimator import cost_estimator, MachineType
-    from pattern_recognizer import PatternType
-    from geometry_analyzer import GeometryAnalyzer
-    
-    FBM_AVAILABLE = True
-    logger.info("FBM system loaded successfully")
-except ImportError as e:
-    FBM_AVAILABLE = False
-    logger.warning(f"FBM system not available: {e}")
+# Lazy-loaded FBM module references (avoid loading OpenCASCADE in Gunicorn web workers)
+FBM_AVAILABLE = None
+AdvancedMachiningProcessPlanner = None
+AdvancedFeatureType = None
+AdvancedMachiningFeature = None
+MachiningOperation = None
+material_db = None
+MaterialType = None
+tool_library = None
+ToolType = None
+cost_estimator = None
+MachineType = None
+PatternType = None
+GeometryAnalyzer = None
+
+
+def _load_fbm_modules() -> bool:
+    """Import heavy FBM/OpenCASCADE modules on demand."""
+    global FBM_AVAILABLE
+    global AdvancedMachiningProcessPlanner, AdvancedFeatureType, AdvancedMachiningFeature, MachiningOperation
+    global material_db, MaterialType, tool_library, ToolType
+    global cost_estimator, MachineType, PatternType, GeometryAnalyzer
+
+    if FBM_AVAILABLE is not None:
+        return FBM_AVAILABLE
+
+    try:
+        from FBM_advanced import (
+            AdvancedMachiningProcessPlanner as _Planner,
+            AdvancedFeatureType as _AdvFeatureType,
+            AdvancedMachiningFeature as _AdvFeature,
+            MachiningOperation as _MachOp,
+        )
+        from material_database import material_db as _mdb, MaterialType as _MType
+        from tool_library import tool_library as _tlib, ToolType as _TType
+        from cost_estimator import cost_estimator as _cest, MachineType as _MachType
+        from pattern_recognizer import PatternType as _PType
+        from geometry_analyzer import GeometryAnalyzer as _GAnalyzer
+
+        AdvancedMachiningProcessPlanner = _Planner
+        AdvancedFeatureType = _AdvFeatureType
+        AdvancedMachiningFeature = _AdvFeature
+        MachiningOperation = _MachOp
+        material_db = _mdb
+        MaterialType = _MType
+        tool_library = _tlib
+        ToolType = _TType
+        cost_estimator = _cest
+        MachineType = _MachType
+        PatternType = _PType
+        GeometryAnalyzer = _GAnalyzer
+        FBM_AVAILABLE = True
+        logger.info("FBM system loaded successfully")
+    except ImportError as e:
+        FBM_AVAILABLE = False
+        logger.warning(f"FBM system not available: {e}")
+    return FBM_AVAILABLE
 
 
 class FBMAnalyzer:
@@ -43,7 +81,7 @@ class FBMAnalyzer:
     """
     
     def __init__(self):
-        if not FBM_AVAILABLE:
+        if not _load_fbm_modules():
             raise RuntimeError("FBM system is not available. Check FBM module imports.")
     
     def analyze_file(self, file_path: str) -> Dict:
@@ -65,6 +103,7 @@ class FBMAnalyzer:
         logger.info(f"Starting FBM analysis for {file_path}")
         
         try:
+            _load_fbm_modules()
             # Initialize FBM planner
             planner = AdvancedMachiningProcessPlanner(file_path)
             
@@ -135,24 +174,24 @@ class FBMAnalyzer:
                 })
             
             # Add thread-specific data
-            if hasattr(feature, 'thread_pitch') and feature.thread_pitch > 0:
+            if getattr(feature, 'thread_pitch', None) is not None and feature.thread_pitch > 0:
                 feature_data.update({
                     'thread_pitch': float(feature.thread_pitch),
                     'thread_type': feature.thread_type,
                 })
             
             # Add counterbore/countersink data
-            if hasattr(feature, 'shoulder_diameter') and feature.shoulder_diameter > 0:
+            if getattr(feature, 'shoulder_diameter', None) is not None and feature.shoulder_diameter > 0:
                 feature_data.update({
                     'shoulder_diameter': float(feature.shoulder_diameter),
-                    'shoulder_depth': float(feature.shoulder_depth) if feature.shoulder_depth else None,
+                    'shoulder_depth': float(feature.shoulder_depth) if getattr(feature, 'shoulder_depth', None) is not None else None,
                 })
             
-            if hasattr(feature, 'sink_angle') and feature.sink_angle > 0:
+            if getattr(feature, 'sink_angle', None) is not None and feature.sink_angle > 0:
                 feature_data['sink_angle'] = float(feature.sink_angle)
             
             # Add boss/protrusion data
-            if hasattr(feature, 'height') and feature.height > 0:
+            if getattr(feature, 'height', None) is not None and feature.height > 0:
                 feature_data['height'] = float(feature.height)
             
             result.append(feature_data)
@@ -301,8 +340,9 @@ class FBMAnalyzer:
             total_machining_time_minutes = sum(op['estimated_time'] for op in operations)
             total_machining_time_hours = total_machining_time_minutes / 60.0
             
-            # Get volume from summary or calculate
-            volume_cm3 = fbm_result.get('summary', {}).get('total_volume', 0)
+            # Get volume from summary
+            summary = fbm_result.get('summary', {})
+            volume_cm3 = summary.get('total_volume_cm3', summary.get('total_volume', 0))
             
             # Use FBM cost estimator
             cost_result = cost_estimator.estimate_complete_cost(
@@ -428,11 +468,20 @@ class FBMAnalyzer:
             return False
 
 
-# Singleton instance
+# Lazy singleton instance (never load OpenCASCADE at import time)
 fbm_analyzer = None
-if FBM_AVAILABLE:
+
+
+def get_fbm_analyzer():
+    """Return the lazily initialized FBMAnalyzer singleton, or None if unavailable."""
+    global fbm_analyzer
+    if fbm_analyzer is not None:
+        return fbm_analyzer
+    if not _load_fbm_modules():
+        return None
     try:
         fbm_analyzer = FBMAnalyzer()
     except Exception as e:
         logger.error(f"Failed to initialize FBMAnalyzer singleton: {e}")
-        FBM_AVAILABLE = False
+        return None
+    return fbm_analyzer

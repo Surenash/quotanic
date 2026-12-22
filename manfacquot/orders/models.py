@@ -66,6 +66,8 @@ class Order(models.Model):
     tracking_number = models.CharField(max_length=100, blank=True, null=True)
     shipping_carrier = models.CharField(max_length=100, blank=True, null=True)
     cancellation_reason = models.TextField(blank=True, null=True) # New field
+    razorpay_order_id = models.CharField(max_length=100, blank=True, null=True, unique=True, db_index=True)
+    razorpay_payment_id = models.CharField(max_length=100, blank=True, null=True, unique=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

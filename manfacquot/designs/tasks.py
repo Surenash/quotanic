@@ -48,15 +48,8 @@ except ImportError:
     PYTHONOCC_AVAILABLE = False
     logger.warning("pythonocc-core is not available. Advanced CAD analysis will be limited.")
 
-# Attempt to import FBM system
-try:
-    from .fbm_integration import fbm_analyzer, FBM_AVAILABLE
-    if FBM_AVAILABLE:
-        logger.info("FBM system loaded successfully")
-except ImportError as e:
-    FBM_AVAILABLE = False
-    fbm_analyzer = None
-    logger.warning(f"FBM system not available: {e}")
+# Lazy FBM analyzer accessor (loaded on demand inside Celery tasks)
+from .fbm_integration import get_fbm_analyzer
 
 
 def perform_stl_analysis(file_path):
@@ -335,7 +328,7 @@ def perform_advanced_analysis(file_path, file_extension):
     return analysis_results
 
 
-def perform_fbm_analysis(file_path, file_extension):
+def perform_fbm_analysis(file_path, file_extension, material="Aluminum", quantity=1):
     """
     Performs Feature-Based Machining (FBM) analysis using the FBM system.
     Detects 40+ feature types, generates machining operations, and provides 
@@ -344,7 +337,8 @@ def perform_fbm_analysis(file_path, file_extension):
     This is the most advanced analysis available and should be used for 
     STEP/IGES files when maximum detail is required.
     """
-    if not FBM_AVAILABLE or not fbm_analyzer:
+    fbm_analyzer = get_fbm_analyzer()
+    if not fbm_analyzer:
         logger.error("FBM system is not available. Cannot perform FBM analysis.")
         raise RuntimeError("FBM system not installed or not properly configured.")
     
@@ -366,16 +360,10 @@ def perform_fbm_analysis(file_path, file_extension):
         patterns = fbm_result.get('patterns', [])
         geometry_analysis = fbm_result.get('geometry_analysis', {})
         
-        # Consolidate geometric metrics
-        volume_cm3 = float(summary.get('total_volume_cm3', 0.0))
+        # Consolidate geometric metrics (do NOT sum removed cavity/feature volumes as solid part volume)
+        volume_cm3 = float(summary.get('total_volume_cm3', summary.get('total_volume', 0.0)) or 0.0)
         bbox_mm = summary.get('bbox_mm', [0, 0, 0])
-        surface_area_cm2 = float(summary.get('surface_area_cm2', 0.0))
-        
-        # If not in summary, fallback to feature calculation
-        if volume_cm3 == 0:
-            for feature in features:
-                if feature.get('volume'):
-                    volume_cm3 += float(feature['volume'])
+        surface_area_cm2 = float(summary.get('surface_area_cm2', 0.0) or 0.0)
         
         # Calculate complexity based on FBM data
         num_features = len(features)
@@ -449,11 +437,10 @@ def perform_fbm_analysis(file_path, file_extension):
             if fbm_manufacturing_intelligence:
                 logger.info("Generating FBM manufacturing intelligence report...")
                 
-                # This provides comprehensive value-add analysis for manufacturers
                 intelligence_report = fbm_manufacturing_intelligence.generate_comprehensive_analysis(
                     geometric_data=analysis_results,
-                    material="Aluminum",  # Default, will be overridden by actual design material
-                    quantity=1  # Default, will be overridden by actual quantity
+                    material=material or "Aluminum",
+                    quantity=int(quantity or 1),
                 )
                 
                 # Add intelligence report to analysis results
@@ -624,202 +611,204 @@ def analyze_cad_file(self, design_id):
     """
     logger.info(f"Celery Task: Starting CAD analysis for Design ID: {design_id}")
     try:
-        with transaction.atomic(): # Ensure DB operations are atomic for this task instance
-            # Fetch the design object safely, ensuring it's not processed if status changed
-            design = Design.objects.select_for_update().get(id=design_id)
+        from pathlib import Path
+        import tempfile
 
+        # Phase 1: Short transaction to verify status and read required fields
+        with transaction.atomic():
+            design = Design.objects.select_for_update().get(id=design_id)
             if design.status != DesignStatus.PENDING_ANALYSIS:
                 logger.warning(f"Design ID {design_id} is not in PENDING_ANALYSIS status (current: {design.status}). Skipping analysis.")
                 return f"Skipped: Design {design_id} not in PENDING_ANALYSIS status."
+            s3_file_key = design.s3_file_key
+            design_material = design.material
+            design_quantity = design.quantity
+            design_tolerances = design.tolerances
+            already_requires_review = design.requires_engineering_review
 
-            s3_client = boto3.client(
-                's3',
-                aws_access_key_id=settings.AWS_ACCESS_KEY_ID,
-                aws_secret_access_key=settings.AWS_SECRET_ACCESS_KEY,
-                region_name=settings.AWS_S3_REGION_NAME,
-                endpoint_url=settings.AWS_S3_ENDPOINT_URL,
-                config=boto3.session.Config(signature_version=settings.AWS_S3_SIGNATURE_VERSION)
-            )
-            
-            # Download CAD file from S3 or use local file
+        file_extension = os.path.splitext(s3_file_key)[1].lower()
+        geometric_data = {}
+        analysis_successful = False
+        error_message = None
+        run_auto_quote = False
+        temp_dir_ctx = None
+        s3_client = None
+
+        try:
+            # Phase 2: Locate local file or download from S3 (outside DB transaction!)
             if settings.USE_LOCAL_STORAGE:
-                from pathlib import Path
-                local_file_path = str(Path(settings.MEDIA_ROOT) / design.s3_file_key)
-                
-                if not os.path.exists(local_file_path):
-                    logger.error(f"Local file not found for Design ID {design_id}: {local_file_path}")
-                    design.status = DesignStatus.ANALYSIS_FAILED
-                    design.geometric_data = {"error": "Local file not found."}
-                    design.save()
-                    return f"Failed: Local file not found for Design {design_id}."
-                
-                logger.info(f"Using local file: {local_file_path}")
-                
-                # --- Perform CAD Analysis ---
-                file_extension = os.path.splitext(design.s3_file_key)[1].lower()
-                geometric_data = {}
-                analysis_successful = False
-                error_message = None
+                media_root = Path(settings.MEDIA_ROOT).resolve()
+                resolved_path = (media_root / s3_file_key).resolve()
+                if not resolved_path.is_relative_to(media_root):
+                    error_message = "Invalid local file path."
+                    local_file_path = None
+                elif not resolved_path.exists():
+                    logger.error(f"Local file not found for Design ID {design_id}: {resolved_path}")
+                    error_message = "Local file not found."
+                    local_file_path = None
+                else:
+                    local_file_path = str(resolved_path)
+                    logger.info(f"Using local file: {local_file_path}")
+            else:
+                s3_client = boto3.client(
+                    's3',
+                    aws_access_key_id=settings.AWS_ACCESS_KEY_ID,
+                    aws_secret_access_key=settings.AWS_SECRET_ACCESS_KEY,
+                    region_name=settings.AWS_S3_REGION_NAME,
+                    endpoint_url=settings.AWS_S3_ENDPOINT_URL,
+                    config=boto3.session.Config(signature_version=settings.AWS_S3_SIGNATURE_VERSION)
+                )
+                temp_dir_ctx = tempfile.TemporaryDirectory()
+                local_file_path = os.path.join(temp_dir_ctx.name, f"input{file_extension}")
+                logger.info(f"Downloading S3 object {s3_file_key} to {local_file_path}...")
+                s3_client.download_file(settings.AWS_STORAGE_BUCKET_NAME, s3_file_key, local_file_path)
 
-                try:
-                    if file_extension == '.stl':
-                        if NUMPY_STL_AVAILABLE:
-                            geometric_data = perform_stl_analysis(local_file_path)
-                            analysis_successful = True
-                        else:
-                            error_message = "STL processing library (numpy-stl) not available."
-
-                    elif file_extension in ['.step', '.stp', '.iges', '.igs']:
-                        # Use unified FBM analysis for STEP/IGES files
-                        try:
-                            logger.info(f"Attempting FBM analysis for {file_extension} file...")
-                            geometric_data = perform_fbm_analysis(local_file_path, file_extension)
-                            analysis_successful = True
-                            logger.info("FBM analysis successful")
-                        except Exception as fbm_error:
-                            error_message = f"FBM analysis failed: {fbm_error}"
-                            logger.error(error_message)
-
-                        # Generate view file (GLB with STL fallback)
-                        try:
-                            view_file_path = generate_glb_from_step(local_file_path)
-                            if view_file_path and os.path.exists(view_file_path):
-                                # Determine correct extension (could be .glb or .stl)
-                                view_ext = os.path.splitext(view_file_path)[1].lower()
-                                view_file_key = design.s3_file_key.rsplit('.', 1)[0] + '_view' + view_ext
-                                geometric_data['view_file_key'] = view_file_key
-
-                                # Upload to S3 if not using local storage
-                                if not settings.USE_LOCAL_STORAGE:
-                                    try:
-                                        s3_client.upload_file(view_file_path, settings.AWS_STORAGE_BUCKET_NAME, view_file_key)
-                                        logger.info(f"Successfully uploaded view file to S3: {view_file_key}")
-                                    except Exception as s3_err:
-                                        logger.error(f"Failed to upload view file to S3: {s3_err}")
-
-                                logger.info(f"Successfully generated view file: {view_file_key}")
-                        except Exception as view_err:
-                            logger.warning(f"View file generation failed (non-critical): {view_err}")
-
-                    else:
-                        error_message = f"Unsupported file type: {file_extension}."
-
-                    # --- Generate Snapshot (Isometric Image) ---
-                    try:
-                        thumb_path = local_file_path.rsplit('.', 1)[0] + '_thumb.png'
-                        if generate_snapshot(local_file_path, thumb_path):
-                            thumb_key = design.s3_file_key.rsplit('.', 1)[0] + '_thumb.png'
-                            geometric_data['thumbnail_key'] = thumb_key
-                            if not settings.USE_LOCAL_STORAGE:
-                                s3_client.upload_file(thumb_path, settings.AWS_STORAGE_BUCKET_NAME, thumb_key)
-                            logger.info(f"Successfully generated thumbnail: {thumb_key}")
-                    except Exception as thumb_err:
-                        logger.warning(f"Thumbnail generation failed (non-critical): {thumb_err}")
-
-                    if analysis_successful:
-                        design.geometric_data = geometric_data
-                        design.status = DesignStatus.ANALYSIS_COMPLETE
-                        
-                        # Auto-detect if engineering review is needed (Option 3)
-                        if not design.requires_engineering_review:  # Only auto-set if user didn't manually check it
-                            needs_review = False
-                            
-                            # Check 1: Complex FBM features
-                            fbm_summary = geometric_data.get('fbm_summary', {})
-                            total_features = fbm_summary.get('total_features', 0)
-                            if total_features > 20:
-                                needs_review = True
-                                logger.info(f"Auto-flagging engineering review: {total_features} features detected")
-                            
-                            # Check 2: Tight tolerances
-                            tolerances_str = design.tolerances.lower() if design.tolerances else ''
-                            if any(keyword in tolerances_str for keyword in ['0.01', '0.02', '0.03', '0.04', '0.05']):
-                                if '±' in tolerances_str or '+/-' in tolerances_str:
-                                    needs_review = True
-                                    logger.info(f"Auto-flagging engineering review: Tight tolerances detected")
-                            
-                            # Check 3: Exotic/difficult materials
-                            exotic_materials = ['titanium', 'inconel', 'hastelloy', 'monel', 'nitronic']
-                            if any(mat in design.material.lower() for mat in exotic_materials):
-                                needs_review = True
-                                logger.info(f"Auto-flagging engineering review: Exotic material {design.material}")
-                            
-                            # Check 4: Manufacturing intelligence warnings
-                            mfg_intel = geometric_data.get('manufacturing_intelligence', {})
-                            if mfg_intel.get('difficulty_score', 0) > 0.7:
-                                needs_review = True
-                                logger.info(f"Auto-flagging engineering review: High difficulty score")
-                            
-                            if needs_review:
-                                design.requires_engineering_review = True
-                                logger.info(f"Engineering review REQUIRED for Design ID: {design_id}")
-                        
-                        # CRITICAL: Save to database BEFORE generating quotes
-                        design.save(update_fields=['status', 'geometric_data', 'updated_at', 'requires_engineering_review'])
+            # --- Perform CAD Analysis (shared for both local and S3 storage) ---
+            if local_file_path:
+                if file_extension == '.stl':
+                    if NUMPY_STL_AVAILABLE:
+                        geometric_data = perform_stl_analysis(local_file_path)
                         analysis_successful = True
-                        logger.info(f"CAD analysis successful for Design ID: {design_id}. Status set to ANALYSIS_COMPLETE.")
-                        
-                        # We will trigger auto-quoting OUTSIDE the transaction block
-                        run_auto_quote = True
-
                     else:
-                        design.status = DesignStatus.ANALYSIS_FAILED
-                        design.geometric_data = {"error": error_message or "Unknown analysis error."}
-                        run_auto_quote = False
+                        error_message = "STL processing library (numpy-stl) not available."
 
-                except ValueError as ve:
-                    logger.error(f"CAD analysis failed for Design ID {design_id}: {ve}")
-                    design.status = DesignStatus.ANALYSIS_FAILED
-                    design.geometric_data = {"error": f"Analysis failed: {str(ve)}"}
-                    run_auto_quote = False
-                except RuntimeError as rte:
-                     logger.error(f"CAD analysis runtime error for Design ID {design_id}: {rte}")
-                     design.status = DesignStatus.ANALYSIS_FAILED
-                     design.geometric_data = {"error": f"Analysis runtime error: {str(rte)}"}
-                     run_auto_quote = False
-                except Exception as analysis_exc:
-                    logger.error(f"Unexpected CAD analysis error for Design ID {design_id}: {analysis_exc}")
-                    design.status = DesignStatus.ANALYSIS_FAILED
-                    design.geometric_data = {"error": f"Unexpected analysis error: {str(analysis_exc)}"}
-                    run_auto_quote = False
-                finally:
-                    design.save() # Ensure status and geometric_data are saved
+                elif file_extension in ['.step', '.stp', '.iges', '.igs']:
+                    try:
+                        logger.info(f"Attempting FBM analysis for {file_extension} file...")
+                        geometric_data = perform_fbm_analysis(
+                            local_file_path,
+                            file_extension,
+                            material=design_material,
+                            quantity=design_quantity,
+                        )
+                        analysis_successful = True
+                        logger.info("FBM analysis successful")
+                    except Exception as fbm_error:
+                        error_message = f"FBM analysis failed: {fbm_error}"
+                        logger.error(error_message)
 
-            # End of transaction.atomic()
-            logger.info(f"Successfully processed Design ID: {design_id}. Final status: {design.status}")
-            
-            # Automatically generate quotes after successful analysis and transaction commit
-            if locals().get('run_auto_quote', False):
+                    # Generate view file (GLB with STL fallback)
+                    try:
+                        view_file_path = generate_glb_from_step(local_file_path)
+                        if view_file_path and os.path.exists(view_file_path):
+                            view_ext = os.path.splitext(view_file_path)[1].lower()
+                            view_file_key = s3_file_key.rsplit('.', 1)[0] + '_view' + view_ext
+                            geometric_data['view_file_key'] = view_file_key
+
+                            if not settings.USE_LOCAL_STORAGE and s3_client is not None:
+                                try:
+                                    s3_client.upload_file(view_file_path, settings.AWS_STORAGE_BUCKET_NAME, view_file_key)
+                                    logger.info(f"Successfully uploaded view file to S3: {view_file_key}")
+                                except Exception as s3_err:
+                                    logger.error(f"Failed to upload view file to S3: {s3_err}")
+
+                            logger.info(f"Successfully generated view file: {view_file_key}")
+                    except Exception as view_err:
+                        logger.warning(f"View file generation failed (non-critical): {view_err}")
+
+                else:
+                    error_message = f"Unsupported file type: {file_extension}."
+
+                # --- Generate Snapshot (Isometric Image) ---
                 try:
-                    logger.info(f"Triggering automatic quote generation for Design ID: {design_id}")
-                    from .views import GenerateQuotesView
-                    from rest_framework.test import APIRequestFactory, force_authenticate
-                    
-                    # Create request context
-                    factory = APIRequestFactory()
-                    request = factory.post(f'/api/designs/{design_id}/generate-quotes/')
-                    
-                    # IMPORTANT: Re-fetch design outside transaction to reflect exact DB state
-                    committed_design = Design.objects.get(id=design_id)
-                    
-                    # CRITICAL: Properly authenticate the request
-                    force_authenticate(request, user=committed_design.customer)
-                    
-                    # Call the view
-                    view = GenerateQuotesView.as_view()
-                    response = view(request, id=design_id)
-                    
-                    if response.status_code == 200:
-                        response_data = response.data
-                        quotes_count = response_data.get('message', '').split()[0]
-                        logger.info(f"✅ Successfully auto-generated {quotes_count} quotes for Design ID: {design_id}")
-                    else:
-                        logger.warning(f"❌ Quote generation returned status {response.status_code} for Design ID: {design_id}: {response.data}")
-                except Exception as quote_error:
-                    logger.error(f"❌ Failed to auto-generate quotes for Design ID: {design_id}: {quote_error}", exc_info=True)
-                    # Don't fail the entire analysis task if quote generation fails
-            
-            return f"Successfully processed Design ID: {design_id}. Final status: {design.status}"
+                    thumb_path = local_file_path.rsplit('.', 1)[0] + '_thumb.png'
+                    if generate_snapshot(local_file_path, thumb_path):
+                        thumb_key = s3_file_key.rsplit('.', 1)[0] + '_thumb.png'
+                        geometric_data['thumbnail_key'] = thumb_key
+                        if not settings.USE_LOCAL_STORAGE and s3_client is not None:
+                            s3_client.upload_file(thumb_path, settings.AWS_STORAGE_BUCKET_NAME, thumb_key)
+                        logger.info(f"Successfully generated thumbnail: {thumb_key}")
+                except Exception as thumb_err:
+                    logger.warning(f"Thumbnail generation failed (non-critical): {thumb_err}")
+
+        except ValueError as ve:
+            logger.error(f"CAD analysis failed for Design ID {design_id}: {ve}")
+            error_message = f"Analysis failed: {str(ve)}"
+            analysis_successful = False
+        except RuntimeError as rte:
+            logger.error(f"CAD analysis runtime error for Design ID {design_id}: {rte}")
+            error_message = f"Analysis runtime error: {str(rte)}"
+            analysis_successful = False
+        except Exception as analysis_exc:
+            logger.error(f"Unexpected CAD analysis error for Design ID {design_id}: {analysis_exc}")
+            error_message = f"Unexpected analysis error: {str(analysis_exc)}"
+            analysis_successful = False
+        finally:
+            if temp_dir_ctx is not None:
+                temp_dir_ctx.cleanup()
+
+        # Phase 3: Short transaction to persist analysis results
+        with transaction.atomic():
+            design = Design.objects.select_for_update().get(id=design_id)
+            if analysis_successful:
+                design.geometric_data = geometric_data
+                design.status = DesignStatus.ANALYSIS_COMPLETE
+
+                if not already_requires_review:
+                    needs_review = False
+
+                    fbm_summary = geometric_data.get('fbm_summary', {})
+                    total_features = fbm_summary.get('total_features', 0)
+                    if total_features > 20:
+                        needs_review = True
+                        logger.info(f"Auto-flagging engineering review: {total_features} features detected")
+
+                    tolerances_str = design_tolerances.lower() if design_tolerances else ''
+                    if any(keyword in tolerances_str for keyword in ['0.01', '0.02', '0.03', '0.04', '0.05']):
+                        if '±' in tolerances_str or '+/-' in tolerances_str:
+                            needs_review = True
+                            logger.info("Auto-flagging engineering review: Tight tolerances detected")
+
+                    exotic_materials = ['titanium', 'inconel', 'hastelloy', 'monel', 'nitronic']
+                    if any(mat in design_material.lower() for mat in exotic_materials):
+                        needs_review = True
+                        logger.info(f"Auto-flagging engineering review: Exotic material {design_material}")
+
+                    mfg_intel = geometric_data.get('manufacturing_intelligence', {})
+                    if mfg_intel.get('difficulty_score', 0) > 0.7:
+                        needs_review = True
+                        logger.info("Auto-flagging engineering review: High difficulty score")
+
+                    if needs_review:
+                        design.requires_engineering_review = True
+                        logger.info(f"Engineering review REQUIRED for Design ID: {design_id}")
+
+                design.save(update_fields=['status', 'geometric_data', 'updated_at', 'requires_engineering_review'])
+                logger.info(f"CAD analysis successful for Design ID: {design_id}. Status set to ANALYSIS_COMPLETE.")
+                run_auto_quote = True
+            else:
+                design.status = DesignStatus.ANALYSIS_FAILED
+                design.geometric_data = {"error": error_message or "Unknown analysis error."}
+                design.save(update_fields=['status', 'geometric_data', 'updated_at'])
+                run_auto_quote = False
+
+        final_status = design.status
+        logger.info(f"Successfully processed Design ID: {design_id}. Final status: {final_status}")
+
+        # Phase 4: Automatically generate quotes OUTSIDE the DB transaction
+        if run_auto_quote:
+            try:
+                logger.info(f"Triggering automatic quote generation for Design ID: {design_id}")
+                from .views import GenerateQuotesView
+                from rest_framework.test import APIRequestFactory, force_authenticate
+
+                factory = APIRequestFactory()
+                request = factory.post(f'/api/designs/{design_id}/generate-quotes/')
+                committed_design = Design.objects.get(id=design_id)
+                force_authenticate(request, user=committed_design.customer)
+                view = GenerateQuotesView.as_view()
+                response = view(request, id=design_id)
+
+                if response.status_code == 200:
+                    response_data = response.data
+                    quotes_count = response_data.get('message', '').split()[0]
+                    logger.info(f"Successfully auto-generated {quotes_count} quotes for Design ID: {design_id}")
+                else:
+                    logger.warning(f"Quote generation returned status {response.status_code} for Design ID: {design_id}: {response.data}")
+            except Exception as quote_error:
+                logger.error(f"Failed to auto-generate quotes for Design ID: {design_id}: {quote_error}", exc_info=True)
+
+        return f"Successfully processed Design ID: {design_id}. Final status: {final_status}"
 
     except Design.DoesNotExist:
         logger.error(f"Design ID {design_id} not found in database for analysis.")

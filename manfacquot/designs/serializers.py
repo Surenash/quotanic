@@ -1,9 +1,42 @@
 import os
 import boto3
 from django.conf import settings
+from django.db import transaction
 from rest_framework import serializers
 from .models import Design, DesignStatus
 from accounts.models import UserRole # To validate user role if needed
+
+_s3_client = None
+
+
+def _get_s3_client():
+    """Return a cached module-level boto3 S3 client."""
+    global _s3_client
+    if _s3_client is None:
+        _s3_client = boto3.client(
+            's3',
+            aws_access_key_id=settings.AWS_ACCESS_KEY_ID,
+            aws_secret_access_key=settings.AWS_SECRET_ACCESS_KEY,
+            region_name=settings.AWS_S3_REGION_NAME,
+            endpoint_url=settings.AWS_S3_ENDPOINT_URL,
+        )
+    return _s3_client
+
+
+def _validate_s3_file_key(value, context):
+    if not value or len(value.strip()) == 0:
+        raise serializers.ValidationError("s3_file_key cannot be empty.")
+    if '\x00' in value or '\\' in value or value.startswith('/') or '..' in value.split('/'):
+        raise serializers.ValidationError("Invalid s3_file_key path.")
+    request = context.get('request') if context else None
+    user = getattr(request, 'user', None)
+    if user and user.is_authenticated and not user.is_staff:
+        prefix = settings.AWS_S3_DESIGNS_UPLOAD_PREFIX.strip('/')
+        expected_prefix = f"{prefix}/{user.id}/"
+        if not value.startswith(expected_prefix):
+            raise serializers.ValidationError("s3_file_key does not match expected user path.")
+    return value
+
 
 class DesignSerializer(serializers.ModelSerializer):
     # customer = serializers.PrimaryKeyRelatedField(read_only=True) # Or SlugRelatedField for username
@@ -16,7 +49,7 @@ class DesignSerializer(serializers.ModelSerializer):
         model = Design
         fields = [
             'id',
-            'customer', # FK, writeable for association, but usually set from request.user
+            'customer',
             'customer_email', # Read-only display
             'design_name',
             's3_file_key',
@@ -35,8 +68,8 @@ class DesignSerializer(serializers.ModelSerializer):
             'packaging_requirements',
             'inspection_requirements',
             'requires_engineering_review',
-            'is_internal',    # Added field
-            'status',         # Writeable for admin/internal updates if needed, otherwise read_only post-creation
+            'is_internal',
+            'status',
             'status_display', # Read-only display
             'view_url',
             'thumbnail_url',
@@ -45,7 +78,8 @@ class DesignSerializer(serializers.ModelSerializer):
             'updated_at'
         ]
         read_only_fields = [
-            'id', 'customer_email', 'status_display', 'view_url', 'thumbnail_url',
+            'id', 'customer', 'customer_email', 's3_file_key', 'status', 'is_internal',
+            'status_display', 'view_url', 'thumbnail_url',
             'geometric_data', 'created_at', 'updated_at'
         ]
 
@@ -63,15 +97,8 @@ class DesignSerializer(serializers.ModelSerializer):
         if settings.USE_LOCAL_STORAGE:
             return f"{settings.MEDIA_URL}{target_key}"
         else:
-            s3_client = boto3.client(
-                's3',
-                aws_access_key_id=settings.AWS_ACCESS_KEY_ID,
-                aws_secret_access_key=settings.AWS_SECRET_ACCESS_KEY,
-                region_name=settings.AWS_S3_REGION_NAME,
-                endpoint_url=settings.AWS_S3_ENDPOINT_URL
-            )
             try:
-                url = s3_client.generate_presigned_url(
+                url = _get_s3_client().generate_presigned_url(
                     ClientMethod='get_object',
                     Params={'Bucket': settings.AWS_STORAGE_BUCKET_NAME, 'Key': target_key},
                     ExpiresIn=3600
@@ -107,16 +134,8 @@ class DesignSerializer(serializers.ModelSerializer):
         if settings.USE_LOCAL_STORAGE:
             return f"{settings.MEDIA_URL}{target_key}"
         else:
-            # Generate pre-signed S3 URL
-            s3_client = boto3.client(
-                's3',
-                aws_access_key_id=settings.AWS_ACCESS_KEY_ID,
-                aws_secret_access_key=settings.AWS_SECRET_ACCESS_KEY,
-                region_name=settings.AWS_S3_REGION_NAME,
-                endpoint_url=settings.AWS_S3_ENDPOINT_URL
-            )
             try:
-                url = s3_client.generate_presigned_url(
+                url = _get_s3_client().generate_presigned_url(
                     ClientMethod='get_object',
                     Params={
                         'Bucket': settings.AWS_STORAGE_BUCKET_NAME,
@@ -141,18 +160,7 @@ class DesignSerializer(serializers.ModelSerializer):
         return value
 
     def validate_s3_file_key(self, value):
-        """
-        Basic validation for s3_file_key.
-        Can be expanded to check format or if it belongs to the user's "folder" on S3.
-        """
-        if not value or len(value.strip()) == 0:
-            raise serializers.ValidationError("s3_file_key cannot be empty.")
-        # Example: check if it starts with the expected prefix pattern
-        # from django.conf import settings
-        # expected_prefix = f"{settings.AWS_S3_DESIGNS_UPLOAD_PREFIX.strip('/')}/{self.context['request'].user.id}/"
-        # if not value.startswith(expected_prefix):
-        #     raise serializers.ValidationError("Invalid s3_file_key format or prefix mismatch.")
-        return value
+        return _validate_s3_file_key(value, self.context)
 
     def create(self, validated_data):
         """
@@ -201,15 +209,7 @@ class DesignCreateSerializer(serializers.ModelSerializer):
         # s3_file_key is provided by the client after successful S3 upload.
 
     def validate_s3_file_key(self, value):
-        if not value or len(value.strip()) == 0:
-            raise serializers.ValidationError("s3_file_key cannot be empty and must be provided.")
-        # Add more sophisticated validation if needed, e.g., check expected path structure
-        # for the current user (requires access to request.user from context)
-        # user = self.context['request'].user
-        # expected_prefix = f"{settings.AWS_S3_DESIGNS_UPLOAD_PREFIX.strip('/')}/{user.id}/"
-        # if not value.startswith(expected_prefix):
-        #     raise serializers.ValidationError("s3_file_key does not match expected user path.")
-        return value
+        return _validate_s3_file_key(value, self.context)
 
     def create(self, validated_data):
         user = self.context['request'].user
@@ -230,9 +230,10 @@ class DesignCreateSerializer(serializers.ModelSerializer):
             **validated_data
         )
 
-        # Trigger Celery task for CAD analysis
+        # Trigger Celery task for CAD analysis after DB transaction commits
         from .tasks import analyze_cad_file # Import task here to avoid circular dependency issues at module level
-        analyze_cad_file.delay(design.id)
+        design_id_str = str(design.id)
+        transaction.on_commit(lambda: analyze_cad_file.delay(design_id_str))
 
         return design
 

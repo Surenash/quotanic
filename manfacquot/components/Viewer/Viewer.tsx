@@ -99,9 +99,12 @@ const Viewer: React.FC<ViewerProps> = ({
   };
 
   const downloadOriginal = () => {
+    if (design?.file_url) {
+      window.open(design.file_url, '_blank');
+      return;
+    }
     if (design?.s3_file_key) {
-      // Assuming VITE_API_BASE_URL is available via global or passed down
-      const baseUrl = (window as any).VITE_API_BASE_URL || 'https://api.quotanic.com';
+      const baseUrl = import.meta.env.VITE_API_BASE_URL || '';
       window.open(`${baseUrl}/media/${design.s3_file_key}`, '_blank');
     }
   };
@@ -549,7 +552,7 @@ const AnimationPanel = ({ state, setState }: any) => {
       )}
 
       <button 
-        onClick={() => setState({ type: 'none', orientation: [0, 0, 0], speed: [0, 0.5, 0], length: 2, height: 'low' })}
+        onClick={() => setState({ type: 'none', orientation: [0, 0, 0], speed: [0, 0.5, 0], length: 2, height: 'low', amplitude: 0.5, radius: 2, angle: 45 })}
         style={{ padding: '12px', borderRadius: '8px', border: 'none', background: 'rgba(239, 68, 68, 0.1)', color: '#ef4444', cursor: 'pointer', fontSize: '11px', fontWeight: 700, marginTop: '10px' }}
       >
         STOP & RESET ALL

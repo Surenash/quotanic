@@ -1,32 +1,48 @@
 from rest_framework import generics, permissions
+from rest_framework.exceptions import ValidationError
 from django.shortcuts import get_object_or_404
 from django.db import transaction
 from .models import Quote, QuoteStatus
 from .serializers import QuoteSerializer
-from designs.models import Design
+from designs.models import Design, DesignStatus
 from orders.models import Order, OrderStatus
 
 class IsOwnerOrManufacturerOrReadOnly(permissions.BasePermission):
     """
     Custom permission to only allow:
-    - The design owner to view quotes for their design.
-    - The manufacturer who created the quote to view/edit it.
+    - The design owner to view quotes for their design and accept/reject pending quotes (status only).
+    - The manufacturer who created the quote to view/edit pricing fields (never status) or delete if pending.
     - Admins to do anything.
     """
+    MANUFACTURER_EDITABLE_FIELDS = {'price_usd', 'estimated_lead_time_days', 'notes'}
+
     def has_object_permission(self, request, view, obj):
         if request.method in permissions.SAFE_METHODS:
             # Allow read access if user is design owner or quoting manufacturer
             return obj.design.customer == request.user or obj.manufacturer == request.user or request.user.is_staff
-        
-        # Write permissions are only allowed to the manufacturer who created the quote (if pending)
-        # or the design owner to accept/reject.
-        if request.user == obj.manufacturer and obj.status == 'pending':
-            return True # Manufacturer can edit if pending
-        if request.user == obj.design.customer and obj.status == 'pending':
-            # Customer can only PATCH to change status
-            return request.method == 'PATCH'
-        
-        return request.user.is_staff
+
+        if request.user.is_staff:
+            return True
+
+        if request.user == obj.manufacturer:
+            if obj.status != QuoteStatus.PENDING:
+                return False
+            if request.method == 'DELETE':
+                return True
+            if request.method in ('PUT', 'PATCH'):
+                payload_keys = set(request.data.keys()) if hasattr(request.data, 'keys') else set()
+                return payload_keys.issubset(self.MANUFACTURER_EDITABLE_FIELDS)
+            return False
+
+        if request.user == obj.design.customer:
+            if obj.status != QuoteStatus.PENDING or request.method != 'PATCH':
+                return False
+            payload_keys = set(request.data.keys()) if hasattr(request.data, 'keys') else set()
+            if payload_keys != {'status'}:
+                return False
+            return request.data.get('status') in {QuoteStatus.ACCEPTED, QuoteStatus.REJECTED}
+
+        return False
 
 class QuoteListCreateView(generics.ListCreateAPIView):
     """
@@ -57,8 +73,6 @@ class QuoteListCreateView(generics.ListCreateAPIView):
 
         serializer.save(design=design, manufacturer=self.request.user)
 
-        serializer.save(design=design, manufacturer=self.request.user)
-
 class QuoteListView(generics.ListAPIView):
     """
     GET /api/quotes/ - List all quotes for the authenticated user.
@@ -85,29 +99,41 @@ class QuoteDetailView(generics.RetrieveUpdateDestroyAPIView):
     """
     queryset = Quote.objects.all()
     serializer_class = QuoteSerializer
-    permission_classes = [IsOwnerOrManufacturerOrReadOnly]
+    permission_classes = [permissions.IsAuthenticated, IsOwnerOrManufacturerOrReadOnly]
     lookup_field = 'id'
 
     def perform_update(self, serializer):
-        # Check if status is being updated to ACCEPTED
         new_status = serializer.validated_data.get('status')
-        
+
         if new_status == QuoteStatus.ACCEPTED:
             with transaction.atomic():
+                quote = Quote.objects.select_for_update().get(pk=serializer.instance.pk)
+                if quote.status != QuoteStatus.PENDING:
+                    raise ValidationError({"status": "Only pending quotes can be accepted."})
+
                 quote = serializer.save()
-                
+
+                # Reject competing pending quotes for the same design
+                Quote.objects.filter(
+                    design=quote.design,
+                    status=QuoteStatus.PENDING,
+                ).exclude(pk=quote.pk).update(status=QuoteStatus.REJECTED)
+
+                # Mark design as ordered
+                design = quote.design
+                design.status = DesignStatus.ORDERED
+                design.save(update_fields=['status', 'updated_at'])
+
                 # Check if an order already exists for this quote to prevent duplicates
                 if not Order.objects.filter(accepted_quote=quote).exists():
-                    # Create the Order
                     order = Order.objects.create(
-                        design=quote.design,
+                        design=design,
                         accepted_quote=quote,
-                        customer=quote.design.customer,
+                        customer=design.customer,
                         manufacturer=quote.manufacturer,
                         status=OrderStatus.PENDING_PAYMENT,
                         order_total_price_usd=quote.price_usd,
                     )
-                    # Calculate initial estimated delivery date based on quote's lead time
                     order.calculate_and_set_estimated_delivery(quote.estimated_lead_time_days)
                     order.save()
         else:

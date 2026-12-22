@@ -33,6 +33,24 @@ const ManufacturerSettingsPage = () => {
         "Surface Roughness Measurement": 25
     };
 
+    const [rawDrafts, setRawDrafts] = useState<Record<string, string>>({});
+
+    const normalizeSettings = (raw: any) => {
+        const capabilities = raw ? JSON.parse(JSON.stringify(raw)) : {};
+        if (!capabilities.pricing_factors) capabilities.pricing_factors = {};
+        if (!capabilities.pricing_factors.qc) capabilities.pricing_factors.qc = {};
+        if (!capabilities.pricing_factors.qc.inspection_costs || Object.keys(capabilities.pricing_factors.qc.inspection_costs).length === 0) {
+            capabilities.pricing_factors.qc.inspection_costs = { ...DEFAULT_QC };
+        }
+        // Sync materials_supported <-> selected_materials
+        const syncedMaterials = capabilities.selected_materials?.length
+            ? capabilities.selected_materials
+            : (capabilities.materials_supported || []);
+        capabilities.selected_materials = [...syncedMaterials];
+        capabilities.materials_supported = [...syncedMaterials];
+        return capabilities;
+    };
+
     useEffect(() => {
         loadSettings();
     }, []);
@@ -40,15 +58,8 @@ const ManufacturerSettingsPage = () => {
     const loadSettings = async () => {
         try {
             const data = await api.getManufacturerSettings();
-            let capabilities = data.capabilities || {};
-            
-            if (!capabilities.pricing_factors) capabilities.pricing_factors = {};
-            if (!capabilities.pricing_factors.qc) capabilities.pricing_factors.qc = {};
-            if (!capabilities.pricing_factors.qc.inspection_costs || Object.keys(capabilities.pricing_factors.qc.inspection_costs).length === 0) {
-                capabilities.pricing_factors.qc.inspection_costs = { ...DEFAULT_QC };
-            }
-
-            setSettings(capabilities);
+            setSettings(normalizeSettings(data.capabilities));
+            setRawDrafts({});
         } catch (err) {
             setNotification({ show: true, message: 'Failed to load settings', type: 'error' });
         } finally {
@@ -72,7 +83,8 @@ const ManufacturerSettingsPage = () => {
         if (!window.confirm('Reset all settings to defaults? This cannot be undone.')) return;
         try {
             const data = await api.resetManufacturerSettings();
-            setSettings(data.capabilities);
+            setSettings(normalizeSettings(data.capabilities));
+            setRawDrafts({});
             setNotification({ show: true, message: 'Settings reset to defaults', type: 'success' });
         } catch (err) {
             setNotification({ show: true, message: 'Failed to reset settings', type: 'error' });
@@ -80,14 +92,16 @@ const ManufacturerSettingsPage = () => {
     };
 
     const updateSetting = (path: string[], value: any) => {
-        const newSettings = JSON.parse(JSON.stringify(settings));
-        let current = newSettings;
-        for (let i = 0; i < path.length - 1; i++) {
-            if (!current[path[i]]) current[path[i]] = {};
-            current = current[path[i]];
-        }
-        current[path[path.length - 1]] = value;
-        setSettings(newSettings);
+        setSettings((prev: any) => {
+            const newSettings = JSON.parse(JSON.stringify(prev || {}));
+            let current = newSettings;
+            for (let i = 0; i < path.length - 1; i++) {
+                if (!current[path[i]]) current[path[i]] = {};
+                current = current[path[i]];
+            }
+            current[path[path.length - 1]] = value;
+            return newSettings;
+        });
     };
 
     const getSetting = (path: string[]) => {
@@ -99,37 +113,89 @@ const ManufacturerSettingsPage = () => {
         return current;
     };
 
-    const handleSmartInput = (path: string[], e: any, isPercentage: boolean = false, isRate: boolean = false) => {
-        const value = e.target.value;
+    const getDisplayValue = (
+        path: string[],
+        val: any,
+        options?: { isPercentage?: boolean; isRate?: boolean; isCurrency?: boolean }
+    ): string => {
+        const draftKey = path.join('.');
+        if (Object.prototype.hasOwnProperty.call(rawDrafts, draftKey)) {
+            return rawDrafts[draftKey];
+        }
+        if (val === undefined || val === null || val === '') return '';
+        const num = Number(val);
+        if (!Number.isFinite(num)) return String(val);
+        let scaled = num;
+        if (options?.isPercentage) scaled = scaled * 100;
+        if (options?.isRate && rateUnit === 'hour') scaled = scaled * 60;
+        if (options?.isCurrency) scaled = scaled * rate;
+        return Number(scaled.toFixed(4)).toString();
+    };
+
+    const handleSmartInput = (
+        path: string[],
+        e: any,
+        isPercentage: boolean = false,
+        isRate: boolean = false,
+        isCurrency: boolean = false
+    ) => {
+        const draftKey = path.join('.');
         if (e.type === 'keydown') {
             if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
                 e.preventDefault();
-                let currentVal = parseFloat(getSetting(path) || 0);
-                const step = isPercentage ? 0.01 : (isRate && rateUnit === 'hour' ? 1/60 : 1);
+                const currentVal = parseFloat(getSetting(path) ?? 0) || 0;
+                const step = isPercentage ? 0.01 : (isRate && rateUnit === 'hour' ? 1 / 60 : (isCurrency ? 1 / rate : 1));
                 const nextVal = e.key === 'ArrowUp' ? currentVal + step : currentVal - step;
+                setRawDrafts((prev) => {
+                    const copy = { ...prev };
+                    delete copy[draftKey];
+                    return copy;
+                });
                 updateSetting(path, Math.max(0, nextVal));
             }
             return;
         }
-        if (value === '') { updateSetting(path, null); return; }
-        if (value === '.' || value === '-') { updateSetting(path, value); return; }
-        if (!isNaN(parseFloat(value)) && /^-?\d*\.?\d*$/.test(value)) {
-            let num = parseFloat(value);
-            if (isPercentage) num = num / 100;
-            if (isRate && rateUnit === 'hour') num = num / 60;
-            updateSetting(path, num);
+        const value = e.target.value;
+        if (value === '') {
+            setRawDrafts((prev) => ({ ...prev, [draftKey]: '' }));
+            updateSetting(path, null);
+            return;
+        }
+        if (/^-?\d*\.?\d*$/.test(value)) {
+            setRawDrafts((prev) => ({ ...prev, [draftKey]: value }));
+            const parsed = parseFloat(value);
+            if (value !== '.' && value !== '-' && Number.isFinite(parsed)) {
+                let stored = parsed;
+                if (isPercentage) stored = stored / 100;
+                if (isRate && rateUnit === 'hour') stored = stored / 60;
+                if (isCurrency && rate > 0) stored = stored / rate;
+                updateSetting(path, stored);
+            }
         }
     };
 
+    const clearDraft = (path: string[]) => {
+        const draftKey = path.join('.');
+        setRawDrafts((prev) => {
+            if (!Object.prototype.hasOwnProperty.call(prev, draftKey)) return prev;
+            const copy = { ...prev };
+            delete copy[draftKey];
+            return copy;
+        });
+    };
+
     const deleteSetting = (path: string[]) => {
-        const newSettings = JSON.parse(JSON.stringify(settings));
-        let current = newSettings;
-        for (let i = 0; i < path.length - 1; i++) {
-            if (!current[path[i]]) return;
-            current = current[path[i]];
-        }
-        delete current[path[path.length - 1]];
-        setSettings(newSettings);
+        clearDraft(path);
+        setSettings((prev: any) => {
+            const newSettings = JSON.parse(JSON.stringify(prev || {}));
+            let current = newSettings;
+            for (let i = 0; i < path.length - 1; i++) {
+                if (!current[path[i]]) return prev;
+                current = current[path[i]];
+            }
+            delete current[path[path.length - 1]];
+            return newSettings;
+        });
     };
 
     if (loading) return <div style={{ padding: '40px', textAlign: 'center' }}>Loading settings...</div>;
@@ -159,11 +225,23 @@ const ManufacturerSettingsPage = () => {
 
     const addCustomMaterial = () => {
         const name = window.prompt('Enter material name:');
-        if (name) {
-            const currentSelected = settings.selected_materials || [];
-            updateSetting(['selected_materials'], [...currentSelected, name]);
-            updateSetting(['materials_supported'], [...currentSelected, name]); // Sync legacy
-            updateSetting(['pricing_factors', 'material_properties', name], { density_g_cm3: 2.7, cost_usd_kg: 5.0 });
+        if (name && name.trim()) {
+            const trimmed = name.trim();
+            setSettings((prev: any) => {
+                const next = JSON.parse(JSON.stringify(prev || {}));
+                const currentSelected = Array.isArray(next.selected_materials) ? next.selected_materials : [];
+                if (!currentSelected.includes(trimmed)) {
+                    const updated = [...currentSelected, trimmed];
+                    next.selected_materials = updated;
+                    next.materials_supported = updated;
+                }
+                if (!next.pricing_factors) next.pricing_factors = {};
+                if (!next.pricing_factors.material_properties) next.pricing_factors.material_properties = {};
+                if (!next.pricing_factors.material_properties[trimmed]) {
+                    next.pricing_factors.material_properties[trimmed] = { density_g_cm3: 2.7, cost_usd_kg: 5.0 };
+                }
+                return next;
+            });
         }
     };
 
@@ -286,11 +364,11 @@ const ManufacturerSettingsPage = () => {
                                             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '12px' }}>
                                                 <div>
                                                     <label style={{ fontSize: '11px', color: 'var(--text-secondary)', display: 'block', marginBottom: '4px' }}>Density (g/cm³)</label>
-                                                    <input type="text" value={props.density_g_cm3 ?? ''} onChange={(e) => handleSmartInput(['pricing_factors', 'material_properties', material, 'density_g_cm3'], e)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'material_properties', material, 'density_g_cm3'], e)} style={{ ...styles.input, width: '100%', padding: '8px' }} />
+                                                    <input type="text" value={getDisplayValue(['pricing_factors', 'material_properties', material, 'density_g_cm3'], props.density_g_cm3)} onChange={(e) => handleSmartInput(['pricing_factors', 'material_properties', material, 'density_g_cm3'], e)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'material_properties', material, 'density_g_cm3'], e)} onBlur={() => clearDraft(['pricing_factors', 'material_properties', material, 'density_g_cm3'])} style={{ ...styles.input, width: '100%', padding: '8px' }} />
                                                 </div>
                                                 <div>
                                                     <label style={{ fontSize: '11px', color: 'var(--text-secondary)', display: 'block', marginBottom: '4px' }}>Cost ({currency}/kg)</label>
-                                                    <input type="text" value={props.cost_usd_kg ?? ''} onChange={(e) => handleSmartInput(['pricing_factors', 'material_properties', material, 'cost_usd_kg'], e)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'material_properties', material, 'cost_usd_kg'], e)} style={{ ...styles.input, width: '100%', padding: '8px' }} />
+                                                    <input type="text" value={getDisplayValue(['pricing_factors', 'material_properties', material, 'cost_usd_kg'], props.cost_usd_kg, { isCurrency: true })} onChange={(e) => handleSmartInput(['pricing_factors', 'material_properties', material, 'cost_usd_kg'], e, false, false, true)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'material_properties', material, 'cost_usd_kg'], e, false, false, true)} onBlur={() => clearDraft(['pricing_factors', 'material_properties', material, 'cost_usd_kg'])} style={{ ...styles.input, width: '100%', padding: '8px' }} />
                                                 </div>
                                                 <div style={{ gridColumn: 'span 2' }}>
                                                     <label style={{ fontSize: '11px', color: 'var(--text-secondary)', display: 'block', marginBottom: '4px' }}>Supplier API</label>
@@ -358,14 +436,17 @@ const ManufacturerSettingsPage = () => {
                             </div>
                             <div style={{ display: 'grid', gap: '12px' }}>
                                 {(settings.processes || []).map((machine: string) => {
-                                    const minRate = pf.machining?.rates?.[machine] ?? 1.5;
-                                    const displayValue = rateUnit === 'hour' ? (typeof minRate === 'number' ? (minRate * 60).toFixed(2) : minRate) : minRate;
+                                    const storedMinRate = pf.machining?.rates?.[machine];
+                                    const effectiveMinRate = storedMinRate === undefined ? 1.5 : storedMinRate;
+                                    const ratePath = ['pricing_factors', 'machining', 'rates', machine];
+                                    const displayValue = getDisplayValue(ratePath, effectiveMinRate, { isRate: true, isCurrency: true });
+                                    const previewMinUsd = typeof effectiveMinRate === 'number' ? effectiveMinRate : 0;
                                     return (
                                         <div key={machine} style={{ display: 'grid', gridTemplateColumns: '1fr 150px 150px', gap: '16px', alignItems: 'center', padding: '12px', background: 'rgba(255,255,255,0.02)', borderRadius: '8px' }}>
                                             <span style={{ color: '#CBD5E1', fontSize: '14px' }}>{machine}</span>
-                                            <input type="text" value={displayValue ?? ''} onChange={(e) => handleSmartInput(['pricing_factors', 'machining', 'rates', machine], e, false, true)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'machining', 'rates', machine], e, false, true)} style={{ ...styles.input, width: '100%', padding: '6px' }} />
+                                            <input type="text" value={displayValue} onChange={(e) => handleSmartInput(ratePath, e, false, true, true)} onKeyDown={(e) => handleSmartInput(ratePath, e, false, true, true)} onBlur={() => clearDraft(ratePath)} style={{ ...styles.input, width: '100%', padding: '6px' }} />
                                             <div style={{ color: 'var(--neon-cyan)', fontSize: '12px', fontWeight: 'bold' }}>
-                                                {rateUnit === 'hour' ? `≈ ${formatPrice((parseFloat(displayValue || "0") / 60))}/min` : `≈ ${formatPrice((parseFloat(displayValue || "0") * 60))}/hr`}
+                                                {rateUnit === 'hour' ? `≈ ${formatPrice(previewMinUsd)}/min` : `≈ ${formatPrice(previewMinUsd * 60)}/hr`}
                                             </div>
                                         </div>
                                     );
@@ -376,18 +457,18 @@ const ManufacturerSettingsPage = () => {
                                     <h4 style={{ color: '#E2E8F0', marginBottom: '12px', fontSize: '14px' }}>Labor</h4>
                                     <div style={{ display: 'grid', gap: '12px' }}>
                                         <label style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>Skilled Rate ({currency}/hr)</label>
-                                        <input type="text" value={pf.labor?.skilled_rate_hourly ?? ''} onChange={(e) => handleSmartInput(['pricing_factors', 'labor', 'skilled_rate_hourly'], e)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'labor', 'skilled_rate_hourly'], e)} style={{ ...styles.input, width: '100%' }} />
+                                        <input type="text" value={getDisplayValue(['pricing_factors', 'labor', 'skilled_rate_hourly'], pf.labor?.skilled_rate_hourly, { isCurrency: true })} onChange={(e) => handleSmartInput(['pricing_factors', 'labor', 'skilled_rate_hourly'], e, false, false, true)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'labor', 'skilled_rate_hourly'], e, false, false, true)} onBlur={() => clearDraft(['pricing_factors', 'labor', 'skilled_rate_hourly'])} style={{ ...styles.input, width: '100%' }} />
                                         <label style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>Efficiency (0.1 - 1.0)</label>
-                                        <input type="text" value={pf.labor?.efficiency_factor ?? ''} onChange={(e) => handleSmartInput(['pricing_factors', 'labor', 'efficiency_factor'], e)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'labor', 'efficiency_factor'], e)} style={{ ...styles.input, width: '100%' }} />
+                                        <input type="text" value={getDisplayValue(['pricing_factors', 'labor', 'efficiency_factor'], pf.labor?.efficiency_factor)} onChange={(e) => handleSmartInput(['pricing_factors', 'labor', 'efficiency_factor'], e)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'labor', 'efficiency_factor'], e)} onBlur={() => clearDraft(['pricing_factors', 'labor', 'efficiency_factor'])} style={{ ...styles.input, width: '100%' }} />
                                     </div>
                                 </div>
                                 <div>
                                     <h4 style={{ color: '#E2E8F0', marginBottom: '12px', fontSize: '14px' }}>Material Factors</h4>
                                     <div style={{ display: 'grid', gap: '12px' }}>
                                         <label style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>Scrap Rate %</label>
-                                        <input type="text" value={pf.material_factors?.scrap_rate_percent !== undefined ? (pf.material_factors.scrap_rate_percent * 100).toFixed(2) : ''} onChange={(e) => handleSmartInput(['pricing_factors', 'material_factors', 'scrap_rate_percent'], e, true)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'material_factors', 'scrap_rate_percent'], e, true)} style={{ ...styles.input, width: '100%' }} />
+                                        <input type="text" value={getDisplayValue(['pricing_factors', 'material_factors', 'scrap_rate_percent'], pf.material_factors?.scrap_rate_percent, { isPercentage: true })} onChange={(e) => handleSmartInput(['pricing_factors', 'material_factors', 'scrap_rate_percent'], e, true)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'material_factors', 'scrap_rate_percent'], e, true)} onBlur={() => clearDraft(['pricing_factors', 'material_factors', 'scrap_rate_percent'])} style={{ ...styles.input, width: '100%' }} />
                                         <label style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>Yield Rate %</label>
-                                        <input type="text" value={pf.material_factors?.yield_rate_percent !== undefined ? (pf.material_factors.yield_rate_percent * 100).toFixed(2) : ''} onChange={(e) => handleSmartInput(['pricing_factors', 'material_factors', 'yield_rate_percent'], e, true)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'material_factors', 'yield_rate_percent'], e, true)} style={{ ...styles.input, width: '100%' }} />
+                                        <input type="text" value={getDisplayValue(['pricing_factors', 'material_factors', 'yield_rate_percent'], pf.material_factors?.yield_rate_percent, { isPercentage: true })} onChange={(e) => handleSmartInput(['pricing_factors', 'material_factors', 'yield_rate_percent'], e, true)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'material_factors', 'yield_rate_percent'], e, true)} onBlur={() => clearDraft(['pricing_factors', 'material_factors', 'yield_rate_percent'])} style={{ ...styles.input, width: '100%' }} />
                                     </div>
                                 </div>
                             </div>
@@ -434,17 +515,19 @@ const ManufacturerSettingsPage = () => {
                             <div style={{ display: 'grid', gap: '12px' }}>
                                 {(settings.secondary_ops || []).map((op: string) => {
                                     const props = pf.finishing?.[op] || { min_lot_usd: 100, cost_sq_cm: 0.05 };
+                                    const minLotPath = ['pricing_factors', 'finishing', op, 'min_lot_usd'];
+                                    const sqCmPath = ['pricing_factors', 'finishing', op, 'cost_sq_cm'];
                                     return (
                                         <div key={op} style={{ padding: '16px', background: 'rgba(255,255,255,0.02)', borderRadius: '8px' }}>
                                             <h4 style={{ margin: '0 0 12px 0', color: '#E2E8F0', fontSize: '15px' }}>{op}</h4>
                                             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
                                                 <div>
                                                     <label style={{ fontSize: '11px', color: 'var(--text-secondary)', display: 'block', marginBottom: '4px' }}>Min Lot ({currency})</label>
-                                                    <input type="text" value={props.min_lot_usd ?? ''} onChange={(e) => handleSmartInput(['pricing_factors', 'finishing', op, 'min_lot_usd'], e)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'finishing', op, 'min_lot_usd'], e)} style={{ ...styles.input, width: '100%' }} />
+                                                    <input type="text" value={getDisplayValue(minLotPath, props.min_lot_usd, { isCurrency: true })} onChange={(e) => handleSmartInput(minLotPath, e, false, false, true)} onKeyDown={(e) => handleSmartInput(minLotPath, e, false, false, true)} onBlur={() => clearDraft(minLotPath)} style={{ ...styles.input, width: '100%' }} />
                                                 </div>
                                                 <div>
                                                     <label style={{ fontSize: '11px', color: 'var(--text-secondary)', display: 'block', marginBottom: '4px' }}>{currency} / sq cm</label>
-                                                    <input type="text" value={props.cost_sq_cm ?? ''} onChange={(e) => handleSmartInput(['pricing_factors', 'finishing', op, 'cost_sq_cm'], e)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'finishing', op, 'cost_sq_cm'], e)} style={{ ...styles.input, width: '100%' }} />
+                                                    <input type="text" value={getDisplayValue(sqCmPath, props.cost_sq_cm, { isCurrency: true })} onChange={(e) => handleSmartInput(sqCmPath, e, false, false, true)} onKeyDown={(e) => handleSmartInput(sqCmPath, e, false, false, true)} onBlur={() => clearDraft(sqCmPath)} style={{ ...styles.input, width: '100%' }} />
                                                 </div>
                                             </div>
                                         </div>
@@ -465,21 +548,24 @@ const ManufacturerSettingsPage = () => {
                             <div style={{ display: 'grid', gap: '16px', maxWidth: '600px' }}>
                                 <div>
                                     <label style={{ fontSize: '14px', color: '#CBD5E1', display: 'block', marginBottom: '8px' }}>Global Overhead (%)</label>
-                                    <input type="text" value={pf.overheads?.rate_percent !== undefined ? (pf.overheads.rate_percent * 100).toFixed(2) : ''} onChange={(e) => handleSmartInput(['pricing_factors', 'overheads', 'rate_percent'], e, true)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'overheads', 'rate_percent'], e, true)} style={{ ...styles.input, width: '100%' }} />
+                                    <input type="text" value={getDisplayValue(['pricing_factors', 'overheads', 'rate_percent'], pf.overheads?.rate_percent, { isPercentage: true })} onChange={(e) => handleSmartInput(['pricing_factors', 'overheads', 'rate_percent'], e, true)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'overheads', 'rate_percent'], e, true)} onBlur={() => clearDraft(['pricing_factors', 'overheads', 'rate_percent'])} style={{ ...styles.input, width: '100%' }} />
                                 </div>
                                 <div>
                                     <label style={{ fontSize: '14px', color: '#CBD5E1', display: 'block', marginBottom: '8px' }}>Target Margin (%)</label>
-                                    <input type="text" value={pf.profit_margin?.rate_percent !== undefined ? (pf.profit_margin.rate_percent * 100).toFixed(2) : ''} onChange={(e) => handleSmartInput(['pricing_factors', 'profit_margin', 'rate_percent'], e, true)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'profit_margin', 'rate_percent'], e, true)} style={{ ...styles.input, width: '100%' }} />
+                                    <input type="text" value={getDisplayValue(['pricing_factors', 'profit_margin', 'rate_percent'], pf.profit_margin?.rate_percent, { isPercentage: true })} onChange={(e) => handleSmartInput(['pricing_factors', 'profit_margin', 'rate_percent'], e, true)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'profit_margin', 'rate_percent'], e, true)} onBlur={() => clearDraft(['pricing_factors', 'profit_margin', 'rate_percent'])} style={{ ...styles.input, width: '100%' }} />
                                 </div>
-                                {Object.entries(pf.overheads?.custom_sections || {}).map(([name, value]: [string, any]) => (
+                                {Object.entries(pf.overheads?.custom_sections || {}).map(([name, value]: [string, any]) => {
+                                    const sectionPath = ['pricing_factors', 'overheads', 'custom_sections', name];
+                                    return (
                                     <div key={name}>
                                         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px' }}>
                                             <label style={{ fontSize: '14px', color: 'var(--neon-cyan)' }}>{name} (%)</label>
-                                            <button onClick={() => deleteSetting(['pricing_factors', 'overheads', 'custom_sections', name])} style={{ color: '#EF4444', background: 'transparent', border: 'none', cursor: 'pointer' }}><Trash2 size={14} /></button>
+                                            <button onClick={() => deleteSetting(sectionPath)} style={{ color: '#EF4444', background: 'transparent', border: 'none', cursor: 'pointer' }}><Trash2 size={14} /></button>
                                         </div>
-                                        <input type="text" value={value !== undefined ? (value * 100).toFixed(2) : ''} onChange={(e) => handleSmartInput(['pricing_factors', 'overheads', 'custom_sections', name], e, true)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'overheads', 'custom_sections', name], e, true)} style={{ ...styles.input, width: '100%' }} />
+                                        <input type="text" value={getDisplayValue(sectionPath, value, { isPercentage: true })} onChange={(e) => handleSmartInput(sectionPath, e, true)} onKeyDown={(e) => handleSmartInput(sectionPath, e, true)} onBlur={() => clearDraft(sectionPath)} style={{ ...styles.input, width: '100%' }} />
                                     </div>
-                                ))}
+                                    );
+                                })}
                             </div>
                         </div>
                     )}
@@ -495,20 +581,23 @@ const ManufacturerSettingsPage = () => {
                             <div style={{ display: 'grid', gap: '20px', maxWidth: '600px' }}>
                                 <div>
                                     <label style={{ fontSize: '14px', color: '#CBD5E1', display: 'block', marginBottom: '8px' }}>Eng. Review ({currency})</label>
-                                    <input type="text" value={pf.engineering?.review_fee_usd ?? ''} onChange={(e) => handleSmartInput(['pricing_factors', 'engineering', 'review_fee_usd'], e)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'engineering', 'review_fee_usd'], e)} style={{ ...styles.input, width: '100%' }} />
+                                    <input type="text" value={getDisplayValue(['pricing_factors', 'engineering', 'review_fee_usd'], pf.engineering?.review_fee_usd, { isCurrency: true })} onChange={(e) => handleSmartInput(['pricing_factors', 'engineering', 'review_fee_usd'], e, false, false, true)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'engineering', 'review_fee_usd'], e, false, false, true)} onBlur={() => clearDraft(['pricing_factors', 'engineering', 'review_fee_usd'])} style={{ ...styles.input, width: '100%' }} />
                                 </div>
                                 <h4 style={{ color: '#E2E8F0', marginTop: '12px' }}>Inspection Fees ({currency})</h4>
-                                {Object.entries(pf.qc?.inspection_costs || {}).map(([type, cost]: [string, any]) => (
+                                {Object.entries(pf.qc?.inspection_costs || {}).map(([type, cost]: [string, any]) => {
+                                    const qcPath = ['pricing_factors', 'qc', 'inspection_costs', type];
+                                    return (
                                     <div key={type} style={{ display: 'grid', gridTemplateColumns: '1fr 120px', gap: '12px', alignItems: 'center', padding: '12px', background: 'rgba(255,255,255,0.02)', borderRadius: '8px' }}>
                                         <span style={{ color: 'var(--text-secondary)', fontSize: '12px' }}>{type}</span>
                                         <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                                            <input type="text" value={cost ?? ''} onChange={(e) => handleSmartInput(['pricing_factors', 'qc', 'inspection_costs', type], e)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'qc', 'inspection_costs', type], e)} style={{ ...styles.input }} />
+                                            <input type="text" value={getDisplayValue(qcPath, cost, { isCurrency: true })} onChange={(e) => handleSmartInput(qcPath, e, false, false, true)} onKeyDown={(e) => handleSmartInput(qcPath, e, false, false, true)} onBlur={() => clearDraft(qcPath)} style={{ ...styles.input }} />
                                             {!DEFAULT_QC.hasOwnProperty(type) && (
-                                                <button onClick={() => deleteSetting(['pricing_factors', 'qc', 'inspection_costs', type])} style={{ color: '#EF4444', background: 'transparent', border: 'none', cursor: 'pointer' }}><Trash2 size={14} /></button>
+                                                <button onClick={() => deleteSetting(qcPath)} style={{ color: '#EF4444', background: 'transparent', border: 'none', cursor: 'pointer' }}><Trash2 size={14} /></button>
                                             )}
                                         </div>
                                     </div>
-                                ))}
+                                    );
+                                })}
                             </div>
                         </div>
                     )}
@@ -524,26 +613,29 @@ const ManufacturerSettingsPage = () => {
                             <div style={{ display: 'grid', gap: '20px', maxWidth: '600px' }}>
                                 <div>
                                     <label style={{ fontSize: '14px', color: '#CBD5E1', display: 'block', marginBottom: '8px' }}>Std. Packaging ({currency}/unit)</label>
-                                    <input type="text" value={pf.packaging?.standard_cost_unit ?? ''} onChange={(e) => handleSmartInput(['pricing_factors', 'packaging', 'standard_cost_unit'], e)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'packaging', 'standard_cost_unit'], e)} style={{ ...styles.input, width: '100%' }} />
+                                    <input type="text" value={getDisplayValue(['pricing_factors', 'packaging', 'standard_cost_unit'], pf.packaging?.standard_cost_unit, { isCurrency: true })} onChange={(e) => handleSmartInput(['pricing_factors', 'packaging', 'standard_cost_unit'], e, false, false, true)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'packaging', 'standard_cost_unit'], e, false, false, true)} onBlur={() => clearDraft(['pricing_factors', 'packaging', 'standard_cost_unit'])} style={{ ...styles.input, width: '100%' }} />
                                 </div>
                                 <div>
                                     <label style={{ fontSize: '14px', color: '#CBD5E1', display: 'block', marginBottom: '8px' }}>Custom Packaging ({currency}/unit)</label>
-                                    <input type="text" value={pf.packaging?.custom_cost_unit ?? ''} onChange={(e) => handleSmartInput(['pricing_factors', 'packaging', 'custom_cost_unit'], e)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'packaging', 'custom_cost_unit'], e)} style={{ ...styles.input, width: '100%' }} />
+                                    <input type="text" value={getDisplayValue(['pricing_factors', 'packaging', 'custom_cost_unit'], pf.packaging?.custom_cost_unit, { isCurrency: true })} onChange={(e) => handleSmartInput(['pricing_factors', 'packaging', 'custom_cost_unit'], e, false, false, true)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'packaging', 'custom_cost_unit'], e, false, false, true)} onBlur={() => clearDraft(['pricing_factors', 'packaging', 'custom_cost_unit'])} style={{ ...styles.input, width: '100%' }} />
                                 </div>
-                                {Object.entries(pf.packaging?.custom_sections || {}).map(([name, value]: [string, any]) => (
+                                {Object.entries(pf.packaging?.custom_sections || {}).map(([name, value]: [string, any]) => {
+                                    const pkgPath = ['pricing_factors', 'packaging', 'custom_sections', name];
+                                    return (
                                     <div key={name}>
                                         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px' }}>
                                             <label style={{ fontSize: '14px', color: 'var(--neon-cyan)' }}>{name} ({currency})</label>
-                                            <button onClick={() => deleteSetting(['pricing_factors', 'packaging', 'custom_sections', name])} style={{ color: '#EF4444', background: 'transparent', border: 'none', cursor: 'pointer' }}><Trash2 size={12} /></button>
+                                            <button onClick={() => deleteSetting(pkgPath)} style={{ color: '#EF4444', background: 'transparent', border: 'none', cursor: 'pointer' }}><Trash2 size={12} /></button>
                                         </div>
-                                        <input type="text" value={value ?? ''} onChange={(e) => handleSmartInput(['pricing_factors', 'packaging', 'custom_sections', name], e)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'packaging', 'custom_sections', name], e)} style={{ ...styles.input, width: '100%' }} />
+                                        <input type="text" value={getDisplayValue(pkgPath, value, { isCurrency: true })} onChange={(e) => handleSmartInput(pkgPath, e, false, false, true)} onKeyDown={(e) => handleSmartInput(pkgPath, e, false, false, true)} onBlur={() => clearDraft(pkgPath)} style={{ ...styles.input, width: '100%' }} />
                                     </div>
-                                ))}
+                                    );
+                                })}
                                 <div style={{ borderTop: '1px solid rgba(255,255,255,0.1)', paddingTop: '20px' }}>
                                     <label style={{ fontSize: '14px', color: '#CBD5E1', display: 'block', marginBottom: '8px' }}>Base Logistics ({currency})</label>
-                                    <input type="text" value={pf.logistics?.base_fee_usd ?? ''} onChange={(e) => handleSmartInput(['pricing_factors', 'logistics', 'base_fee_usd'], e)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'logistics', 'base_fee_usd'], e)} style={{ ...styles.input, width: '100%' }} />
+                                    <input type="text" value={getDisplayValue(['pricing_factors', 'logistics', 'base_fee_usd'], pf.logistics?.base_fee_usd, { isCurrency: true })} onChange={(e) => handleSmartInput(['pricing_factors', 'logistics', 'base_fee_usd'], e, false, false, true)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'logistics', 'base_fee_usd'], e, false, false, true)} onBlur={() => clearDraft(['pricing_factors', 'logistics', 'base_fee_usd'])} style={{ ...styles.input, width: '100%' }} />
                                     <label style={{ fontSize: '14px', color: '#CBD5E1', display: 'block', marginBottom: '8px', marginTop: '16px' }}>Cost per kg ({currency})</label>
-                                    <input type="text" value={pf.logistics?.cost_per_kg ?? ''} onChange={(e) => handleSmartInput(['pricing_factors', 'logistics', 'cost_per_kg'], e)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'logistics', 'cost_per_kg'], e)} style={{ ...styles.input, width: '100%' }} />
+                                    <input type="text" value={getDisplayValue(['pricing_factors', 'logistics', 'cost_per_kg'], pf.logistics?.cost_per_kg, { isCurrency: true })} onChange={(e) => handleSmartInput(['pricing_factors', 'logistics', 'cost_per_kg'], e, false, false, true)} onKeyDown={(e) => handleSmartInput(['pricing_factors', 'logistics', 'cost_per_kg'], e, false, false, true)} onBlur={() => clearDraft(['pricing_factors', 'logistics', 'cost_per_kg'])} style={{ ...styles.input, width: '100%' }} />
                                 </div>
                             </div>
                         </div>

@@ -165,9 +165,14 @@ class MachiningOperation:
 
     def to_dict(self) -> Dict:
         """Convert operation to dictionary for JSON export"""
+        feat_type = getattr(self.feature, 'feature_type', None)
+        feat_type_str = feat_type.value if hasattr(feat_type, 'value') else (str(feat_type) if feat_type is not None else None)
         return {
             'operation_id': self.operation_id,
             'name': self.operation_name,
+            'operation_name': self.operation_name,
+            'feature_id': getattr(self.feature, 'feature_id', None),
+            'feature_type': feat_type_str,
             'strategy': self.strategy.value if hasattr(self.strategy, 'value') else str(self.strategy),
             'tool_type': self.tool_type.value if hasattr(self.tool_type, 'value') else str(self.tool_type),
             'tool_diameter': round(self.tool_diameter, 3),

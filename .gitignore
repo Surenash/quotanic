@@ -60,6 +60,7 @@ cloudflared*
 *.pem
 *.key
 *.pub
+temp_key
 *.json
 !package.json
 !tsconfig.json

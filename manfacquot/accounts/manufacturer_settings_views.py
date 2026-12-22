@@ -92,12 +92,75 @@ def get_default_settings():
     }
 
 
+import copy
+from .views import IsManufacturerUser
+
+
+def _deep_merge(target, source):
+    """Recursively merge dict source into a copy of target without mutating inputs."""
+    merged = copy.deepcopy(target) if isinstance(target, dict) else {}
+    if not isinstance(source, dict):
+        return merged
+    for key, value in source.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def _validate_pricing_factors(pricing_factors):
+    """Validate numeric bounds on pricing factors to prevent zero/negative division errors."""
+    if not isinstance(pricing_factors, dict):
+        return
+
+    def _check_positive(val, label):
+        if val is None:
+            return
+        num = float(val)
+        if num <= 0:
+            raise ValueError(f"{label} must be greater than 0.")
+
+    def _check_non_negative(val, label):
+        if val is None:
+            return
+        num = float(val)
+        if num < 0:
+            raise ValueError(f"{label} must be non-negative.")
+
+    mat_factors = pricing_factors.get('material_factors')
+    if isinstance(mat_factors, dict):
+        _check_positive(mat_factors.get('yield_rate_percent'), 'yield_rate_percent')
+        _check_non_negative(mat_factors.get('scrap_rate_percent'), 'scrap_rate_percent')
+
+    labor = pricing_factors.get('labor')
+    if isinstance(labor, dict):
+        _check_positive(labor.get('efficiency_factor'), 'efficiency_factor')
+        _check_non_negative(labor.get('skilled_rate_hourly'), 'skilled_rate_hourly')
+
+    machining = pricing_factors.get('machining')
+    if isinstance(machining, dict):
+        _check_positive(machining.get('material_removal_rate_cm3_min'), 'material_removal_rate_cm3_min')
+        _check_non_negative(machining.get('machining_rate_usd_min'), 'machining_rate_usd_min')
+        rates = machining.get('rates')
+        if isinstance(rates, dict):
+            for machine_name, rate_val in rates.items():
+                _check_non_negative(rate_val, f'machining.rates.{machine_name}')
+
+    mat_props = pricing_factors.get('material_properties')
+    if isinstance(mat_props, dict):
+        for mat_name, props in mat_props.items():
+            if isinstance(props, dict):
+                _check_positive(props.get('density_g_cm3'), f'material_properties.{mat_name}.density_g_cm3')
+                _check_non_negative(props.get('cost_usd_kg'), f'material_properties.{mat_name}.cost_usd_kg')
+
+
 class ManufacturerSettingsView(APIView):
     """
     GET: Retrieve manufacturer settings
     PUT: Update manufacturer settings
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsManufacturerUser]
 
     def get(self, request):
         """Get current manufacturer settings"""
@@ -128,37 +191,32 @@ class ManufacturerSettingsView(APIView):
             manufacturer = Manufacturer.objects.get(user=request.user)
             data = request.data
             
-            # 1. Update capabilities (JSON field)
+            # 1. Deep-merge capabilities (JSON field) without mutating request.data
             if 'capabilities' in data:
-                # Merge logic: if we only send part of capabilities, keep the rest
+                if not isinstance(data['capabilities'], dict):
+                    return Response(
+                        {'error': 'capabilities must be an object'},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
                 current_caps = manufacturer.capabilities or get_default_settings()
-                new_caps = data['capabilities']
-                
-                # Deep update for pricing_factors if present
-                if 'pricing_factors' in new_caps and 'pricing_factors' in current_caps:
-                    current_caps['pricing_factors'].update(new_caps['pricing_factors'])
-                    del new_caps['pricing_factors']
-                
-                current_caps.update(new_caps)
-                manufacturer.capabilities = current_caps
+                new_caps = copy.deepcopy(data['capabilities'])
+
+                if 'pricing_factors' in new_caps:
+                    _validate_pricing_factors(new_caps['pricing_factors'])
+
+                manufacturer.capabilities = _deep_merge(current_caps, new_caps)
             
             # 2. Update core Manufacturer fields
             if 'location' in data:
                 manufacturer.location = data['location']
             if 'about' in data:
                 manufacturer.about = data['about']
-            if 'experience_years' in data:
-                manufacturer.experience_years = data.get('experience_years')
             
             # 3. Update related User fields (Company Name)
             user = manufacturer.user
             if 'company_name' in data:
                 user.company_name = data['company_name']
-            if 'first_name' in data:
-                user.first_name = data['first_name']
-            if 'last_name' in data:
-                user.last_name = data['last_name']
-            user.save()
+                user.save(update_fields=['company_name', 'updated_at'])
             
             manufacturer.save()
             
@@ -183,7 +241,7 @@ class ManufacturerSettingsView(APIView):
 
 class ManufacturerSettingsResetView(APIView):
     """POST: Reset settings to defaults"""
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsManufacturerUser]
 
     def post(self, request):
         """Reset manufacturer settings to defaults"""

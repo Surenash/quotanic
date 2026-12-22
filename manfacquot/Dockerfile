@@ -10,6 +10,8 @@ RUN apt-get update && apt-get install -y \
     libxrender1 \
     libarchive-dev \
     swig \
+    xvfb \
+    libgl1-mesa-dri \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -41,4 +43,4 @@ ENV PYTHONUNBUFFERED=1
 EXPOSE 8000
 
 # Run gunicorn
-CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "3", "gmqp_project.wsgi:application"]
+CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "3", "--timeout", "120", "gmqp_project.wsgi:application"]

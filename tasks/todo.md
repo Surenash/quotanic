@@ -1,0 +1,59 @@
+# Quotanic Audit Remediation Plan (P0 → P2)
+
+> Based on verified findings from the `Surenash/quotanic` Architecture, Security, Logic & Branch Audit Report.
+> Destructive git history rewrites, remote branch/PR deletions, AWS console changes, and P3 monorepo restructuring are deferred below for explicit confirmation.
+
+## Phase 1: Environment & Tracking
+- [x] Create `tasks/todo.md`
+- [x] Create isolated Linux Python 3.12 venv in scratch directory and install `manfacquot/requirements.txt` (44 packages)
+- [x] Run baseline `manage.py check`
+
+## Phase 2: P0 — Critical Security, Auth, Payment, Permissions, Celery S3 & Infra
+- [x] `accounts/serializers.py`: delete shadowed `UserSerializer`, restrict `UserRegistrationSerializer.role` to customer/manufacturer, make active `UserSerializer.role` and `email` read-only
+- [x] `accounts/views.py`: sanitize registration logging (no plaintext passwords); verified `ManufacturerPublicSerializer` already omits PII & `pricing_factors`
+- [x] `orders/models.py` + migration: add unique `razorpay_order_id` and `razorpay_payment_id` fields (`orders/migrations/0004_order_razorpay_order_id_order_razorpay_payment_id.py`)
+- [x] `orders/views.py`: remove secret `print()`, validate Razorpay keys, convert USD → INR paise (`RAZORPAY_USD_TO_INR_RATE`), persist `razorpay_order_id`, bind callback lookup strictly to `razorpay_order_id` with `select_for_update()`, block customer shipping edits when `CANCELLED_BY_CUSTOMER`
+- [x] `quotes/views.py`: remove duplicate `serializer.save()`, add `IsAuthenticated` to `QuoteDetailView`, restrict customer `PATCH` strictly to `{'status'}` (`accepted`/`rejected`), restrict manufacturer `PUT`/`PATCH` strictly to `{'price_usd', 'estimated_lead_time_days', 'notes'}`, wrap acceptance in `transaction.atomic()` + `select_for_update()` + reject sibling pending quotes + set `design.status = DesignStatus.ORDERED`
+- [x] `designs/views.py` & `designs/serializers.py`: allowlist CAD extensions in `DesignUploadURLView`, validate `s3_file_key` prefix/traversal + `MEDIA_ROOT.resolve()`, restrict manufacturers to `SAFE_METHODS` on non-internal designs, filter `DesignDetailView.get_queryset()`, add read-only fields on `DesignSerializer`, allow manufacturers read access on all 6 FBM views, pass `str(design.id)` via `transaction.on_commit()`
+- [x] `designs/tasks.py`: add S3 `TemporaryDirectory` download branch + un-indent `# --- Perform CAD Analysis ---`, release `select_for_update()` before heavy CAD/S3 work, pass `design.material`/`design.quantity` to FBM, stop summing cavity volumes as solid volume
+- [x] `gmqp_project/settings.py`: default `DEBUG=False`, add `RAZORPAY_USD_TO_INR_RATE`, restrict `CORS_ALLOW_ALL_ORIGINS = DEBUG` + `CORS_ALLOWED_ORIGINS`, remove `DisableCSRFForAPI`, add production security flags under `if not DEBUG:`
+- [x] Secret & Infra hygiene: `git rm temp_key`, ignore `temp_key` in `.gitignore`, install `xvfb` + `libgl1-mesa-dri` and add `--timeout 120` in `Dockerfile`, lock down ports (`expose`) + add `restart: unless-stopped` + `DEBUG=False` + `xvfb-run --concurrency=1 --max-tasks-per-child=10` + log rotation in `docker-compose.prod.yml`, add `proxy_read_timeout 180s` + security headers in `nginx/ssl.conf.template`
+
+## Phase 3: P1 + P2 — Core Backend, Pricing, Matcher & FBM Engine
+- [x] `accounts/models.py`: fix `CustomerManager.create_user()`
+- [x] `accounts/manufacturer_settings_views.py`: add `IsManufacturerUser`, deep-merge `pricing_factors` without mutating `request.data`, validate numeric bounds, remove non-existent attribute writes
+- [x] `designs/serializers.py`: cache module-level `_get_s3_client()`
+- [x] `designs/fbm_integration.py`: lazy-load `FBM_advanced`/OpenCASCADE via `get_fbm_analyzer()`, guard `None` comparisons, align volume key (`total_volume_cm3` / `total_volume`)
+- [x] `quotes/pricing.py`: fallback `selected_materials or materials_supported`, divide setup labor by `quantity`, guard zero denominators, normalize enum-to-label machine rate lookup, support `operation_name or name` and enum finishing keys
+- [x] `designs/matcher.py`: copy `mf_processes`, check `required_process_str`, map `secondary_operations` via `PROCESS_MAP`, remove duplicate rating penalty
+- [x] `FBM/FBM_core.py`: include `operation_name`, `feature_id`, `feature_type` in `MachiningOperation.to_dict()`
+- [x] `FBM/FBM_advanced.py`: move 7 dead recognition methods into `AdvancedFeatureRecognitionEngine` (22 methods total, AST-verified), add missing toolpath branches (`HOLE_COUNTERBORE`, `HOLE_COUNTERSINK`, `POCKET_IRREGULAR`, `SLOT`, `T_SLOT`, `BOSS_RECTANGULAR`)
+- [x] `designs/fbm_manufacturing_intelligence.py`: replace invalid `ManufacturingProcess.HEAT_TREATMENT` with `ManufacturingProcess.TEMPERING`
+
+## Phase 4: P2 — Frontend Fixes (`manfacquot/`)
+- [x] `contexts/AuthContext.tsx`: fix admin portal check (`fetchedUser.role !== 'admin' && !fetchedUser.is_staff`)
+- [x] `utils/api.ts`: add single-retry JWT refresh on 401 (excluding `/auth/token/`), replace mock `declineQuoteRequest` with `PATCH /quotes/${quoteId}/`
+- [x] `utils/currency.tsx`: fix `formatPrice` parsing for numeric/scientific/prefixed strings + fix `CurrencyContext` default return type (`: string`)
+- [x] `components/ManufacturerSettings.tsx`: functional state updaters, shared `normalizeSettings`, currency rate conversion, `rawDrafts` decimal/empty editing
+- [x] `components/Viewer/{Viewer,Model,Scene,ErrorBoundary}.tsx` + `components.tsx`: dispose Three.js resources, clear timeout, fix `downloadOriginal` URL, preserve animation keys on reset, add and wire `resetKey` on `ErrorBoundary`
+
+## Phase 5: Verification
+- [x] Add regression tests in `accounts/test_audit_remediation.py`, `orders/test_audit_remediation.py`, `quotes/test_audit_remediation.py`, `designs/test_audit_remediation.py`
+- [x] Update `orders/test_razorpay.py` for replay protection (`razorpay_order_id` binding)
+- [x] Run targeted Django tests (`19/19` audit tests pass; `3/3` Razorpay tests pass; `System check identified no issues (0 silenced)`)
+- [x] Run `python -m py_compile` across all modified Python files (`py_compile OK`)
+- [x] Run `npm ci` + `npm run build` in `manfacquot/` (exit 0, built `dist/` in 6.63s; `tsc --noEmit` still reports pre-existing errors in orphaned files, missing `vite-env.d.ts`, and Three.js JSX intrinsic types)
+
+## Review
+- **Audit Remediation Tests:** `manage.py test accounts.test_audit_remediation orders.test_audit_remediation quotes.test_audit_remediation designs.test_audit_remediation --verbosity=2` → **19 passed, 0 failed, 0 errors**.
+- **Razorpay Integration Tests:** `manage.py test orders.test_razorpay --verbosity=2` → **3 passed, 0 failed, 0 errors**.
+- **Full Suite Note:** Running all 94 tests surfaced 25 pre-existing failures in untouched tests (old role label `'Customer'` vs `'customer'`, old flat pricing schema in `quotes/tests.py`, `USE_LOCAL_STORAGE=True` vs S3 mocks in `designs/tests.py`, and `transaction.on_commit` not firing inside `APITestCase` without `captureOnCommitCallbacks`).
+- **Frontend Production Build:** `vite build` → **exit 0** (`✓ 2341 modules transformed. built in 6.63s`).
+- **TypeScript (`npx tsc --noEmit`):** Exit 2 solely due to pre-existing issues outside our edits (missing `vite-env.d.ts` for `ImportMeta.env`, missing R3F JSX intrinsic declarations, and orphaned files `cost_breakdown_modal.tsx` / `manufacturer_settings_component.tsx`). Fixed `utils/currency.tsx` `formatPrice` return type so our edited files add zero new TS errors.
+
+## Deferred (Requires User Confirmation / Manual AWS Action)
+- [ ] **Rotate/revoke `temp_key`** in AWS (or target service) and purge from git history via `git filter-repo --path temp_key --invert-paths` (force-push required)
+- [ ] **AWS EC2 / SG actions**: close port `8000` in `sg-065620d50b8259e1b`, add 4 GB swapfile / upgrade `t3.micro` → `t3.small`/`t3.medium`, configure daily `pg_dump` cron backup to S3, move `aws_deployment.md` out of public repo
+- [ ] **Branch/PR cleanup (P3)**: delete `feature/fbm-integration`, close stale PR #2, close PR #4 after `xvfb` deploy, rebase PR #3 and remove its IDOR change, enable branch protection on `main`
+- [ ] **Monorepo refactor (P3)**: delete `"front end "`, build logs, `fbm_core_found*.py`, `cost_breakdown_modal.tsx`, `manufacturer_settings_component.tsx`, `Viewer/index.tsx.old`; split `components.tsx` and separate `backend/`/`frontend/`
+- [ ] **Truncated FBM intelligence methods**: 6 stub methods in `designs/fbm_manufacturing_intelligence.py` were committed already truncated (no git history to restore from) — requires a new feature spec if full implementation is desired

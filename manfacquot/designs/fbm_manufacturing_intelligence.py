@@ -270,7 +270,7 @@ class FBMManufacturingIntelligence:
             reqs['secondary_operations'].append(ManufacturingProcess.PASSIVATION)
             reqs['reasoning'].append("Suggested Passivation for Stainless Steel.")
             if '17-4' in norm_mat:
-                reqs['secondary_operations'].append(ManufacturingProcess.HEAT_TREATMENT) # Generic flag
+                reqs['secondary_operations'].append(ManufacturingProcess.TEMPERING)
                 reqs['machines_required'].append("Heat Treat Oven")
                 
         # Titanium

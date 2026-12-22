@@ -12,8 +12,14 @@ class CustomerManager(BaseUserManager):
         return super().get_queryset().filter(role=UserRole.CUSTOMER)
 
     def create_user(self, email, password=None, **extra_fields):
-        extra_fields.setdefault('role', UserRole.CUSTOMER)
-        return self.model(email=email, role=UserRole.CUSTOMER, **extra_fields).save() # This might need adjustment to match BaseUserManager signature properly, usually just defer to creating a user with role preset.
+        if not email:
+            raise ValueError('The Email field must be set')
+        email = self.normalize_email(email)
+        extra_fields['role'] = UserRole.CUSTOMER
+        user = self.model(email=email, **extra_fields)
+        user.set_password(password)
+        user.save(using=self._db)
+        return user
 
 
 class UserManager(BaseUserManager):

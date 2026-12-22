@@ -170,7 +170,13 @@ class CanUpdateSpecificOrderFieldsPermission(permissions.BasePermission):
         # Customer updating shipping address
         if is_customer and 'shipping_address' in updated_fields:
             # Allow customer to update shipping address if order is not too far in progress
-            if obj.status in [OrderStatus.SHIPPED, OrderStatus.IN_PRODUCTION, OrderStatus.COMPLETED, OrderStatus.CANCELLED_BY_MANUFACTURER]:
+            if obj.status in [
+                OrderStatus.SHIPPED,
+                OrderStatus.IN_PRODUCTION,
+                OrderStatus.COMPLETED,
+                OrderStatus.CANCELLED_BY_MANUFACTURER,
+                OrderStatus.CANCELLED_BY_CUSTOMER,
+            ]:
                 self.message = f"Shipping address cannot be updated when order status is '{obj.status}'."
                 return False
 
@@ -186,6 +192,8 @@ class OrderPaymentView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, id, *args, **kwargs):
+        from decimal import Decimal
+
         order = get_object_or_404(Order, id=id)
 
         # Check permission: Only customer (owner) can pay
@@ -199,19 +207,20 @@ class OrderPaymentView(APIView):
             )
 
         # Initialize Razorpay Client
-        # Ensure RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET are in settings.py
-        try:
-            print(f"DEBUG: View - RAZORPAY_KEY_ID: {getattr(settings, 'RAZORPAY_KEY_ID', 'NOT FOUND IN VIEW')}")
-            print(f"DEBUG: View - RAZORPAY_KEY_SECRET: {getattr(settings, 'RAZORPAY_KEY_SECRET', 'NOT FOUND IN VIEW')}")
-            client = razorpay.Client(auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET))
-        except AttributeError:
-             return Response({"error": "Server configuration error: Razorpay keys missing."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        key_id = getattr(settings, 'RAZORPAY_KEY_ID', None)
+        key_secret = getattr(settings, 'RAZORPAY_KEY_SECRET', None)
+        if not key_id or not key_secret:
+            return Response(
+                {"detail": "Payment gateway not configured."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+        client = razorpay.Client(auth=(key_id, key_secret))
 
-        # Razorpay expects amount in paise (1 INR = 100 paise)
-        # order_total_price_usd is essentially acting as INR for this context
-        # assuming the platform uses INR, or we converted USD to INR before this step.
-        # For simplicity, let's treat the decimal value as the main currency unit (e.g. INR).
-        amount_in_subunit = int(order.order_total_price_usd * 100)
+        # Convert USD order total to INR before converting to paise (1 INR = 100 paise)
+        usd_to_inr = Decimal(str(getattr(settings, 'RAZORPAY_USD_TO_INR_RATE', '84.0')))
+        amount_in_subunit = int(
+            (Decimal(str(order.order_total_price_usd)) * usd_to_inr * Decimal('100')).quantize(Decimal('1'))
+        )
 
         data = {
             "amount": amount_in_subunit,
@@ -225,12 +234,14 @@ class OrderPaymentView(APIView):
 
         try:
             razorpay_order = client.order.create(data=data)
+            order.razorpay_order_id = razorpay_order['id']
+            order.save(update_fields=['razorpay_order_id', 'updated_at'])
             # Return necessary details to frontend to open Razorpay Modal
             return Response({
                 "id": razorpay_order['id'],
                 "amount": razorpay_order['amount'],
                 "currency": razorpay_order['currency'],
-                "key": settings.RAZORPAY_KEY_ID,
+                "key": key_id,
                 "order_id": order.id # Our internal order ID
             }, status=status.HTTP_200_OK)
         except Exception as e:
@@ -252,9 +263,16 @@ class PaymentCallbackView(APIView):
         razorpay_signature = request.data.get('razorpay_signature')
 
         if not all([razorpay_payment_id, razorpay_order_id, razorpay_signature]):
-             return Response({"error": "Missing payment details."}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({"error": "Missing payment details."}, status=status.HTTP_400_BAD_REQUEST)
 
-        client = razorpay.Client(auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET))
+        key_id = getattr(settings, 'RAZORPAY_KEY_ID', None)
+        key_secret = getattr(settings, 'RAZORPAY_KEY_SECRET', None)
+        if not key_id or not key_secret:
+            return Response(
+                {"detail": "Payment gateway not configured."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+        client = razorpay.Client(auth=(key_id, key_secret))
 
         try:
             # verify_payment_signature raises an error if verification fails
@@ -266,30 +284,34 @@ class PaymentCallbackView(APIView):
         except razorpay.errors.SignatureVerificationError:
             return Response({"error": "Payment verification failed: Invalid Signature."}, status=status.HTTP_400_BAD_REQUEST)
 
-        # If verification successful, update our Order
-        # We need to find which internal order corresponds to this Razorpay order.
-        # Since we didn't store razorpay_order_id on the model yet, we can't look it up directly.
-        # Ideally, we should have stored it in OrderPaymentView or have the frontend send back our internal 'order_id'.
-        # Let's assume the frontend sends our internal 'internal_order_id' for robust lookup.
-        
         internal_order_id = request.data.get('internal_order_id')
-        if not internal_order_id:
-             # Fallback: If we stored razorpay_order_id in the DB, we'd query by that.
-             # For now, fail if not provided.
-             return Response({"error": "Internal Order ID missing in callback."}, status=status.HTTP_400_BAD_REQUEST)
-
-        order = get_object_or_404(Order, id=internal_order_id)
-
-        if order.status == OrderStatus.PROCESSING:
-             return Response({"message": "Order already processed."}, status=status.HTTP_200_OK)
 
         with transaction.atomic():
+            try:
+                order = Order.objects.select_for_update().get(razorpay_order_id=razorpay_order_id)
+            except Order.DoesNotExist:
+                return Response({"error": "Order not found for this Razorpay order ID."}, status=status.HTTP_404_NOT_FOUND)
+
+            if internal_order_id and str(order.id) != str(internal_order_id):
+                return Response(
+                    {"error": "Razorpay order ID does not match internal order ID."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            if order.status == OrderStatus.PROCESSING and order.razorpay_payment_id == razorpay_payment_id:
+                return Response({"message": "Order already processed."}, status=status.HTTP_200_OK)
+
+            if order.status != OrderStatus.PENDING_PAYMENT:
+                return Response(
+                    {"error": f"Order cannot be marked as paid in status '{order.status}'."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
             old_status = order.status
+            order.razorpay_payment_id = razorpay_payment_id
             order.status = OrderStatus.PROCESSING
-            # Optionally store the transaction ID
-            # order.payment_id = razorpay_payment_id 
-            order.save()
-            
+            order.save(update_fields=['razorpay_payment_id', 'status', 'updated_at'])
+
             order_status_changed.send(sender=self.__class__, order=order, old_status=old_status, new_status=order.status)
 
         return Response({"message": "Payment verified. Order processing started."}, status=status.HTTP_200_OK)
