@@ -12,6 +12,8 @@ RUN apt-get update && apt-get install -y \
     swig \
     xvfb \
     libgl1-mesa-dri \
+    libgomp1 \
+    libglu1-mesa \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
