@@ -29,6 +29,8 @@ services:
     environment:
       - DEBUG=${DEBUG:-False}
       - DATABASE_URL=postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-quotanic_db}
+      - CELERY_BROKER_URL=${CELERY_BROKER_URL:-redis://redis:6379/0}
+      - CELERY_RESULT_BACKEND=${CELERY_RESULT_BACKEND:-redis://redis:6379/0}
       - ALLOWED_HOSTS=${ALLOWED_HOSTS:-localhost,127.0.0.1}
     volumes:
       - ./media:/app/media
@@ -45,12 +47,14 @@ services:
     build: .
     restart: unless-stopped
     logging: *default-logging
-    command: xvfb-run -a -s "-screen 0 1024x768x24" celery -A gmqp_project worker --loglevel=info --concurrency=1 --max-tasks-per-child=10
+    command: sh -c "rm -f /tmp/.X99-lock && Xvfb :99 -screen 0 1024x768x24 -nolisten tcp & export DISPLAY=:99 && exec celery -A gmqp_project worker --loglevel=info --concurrency=1 --max-tasks-per-child=10"
     env_file:
       - .env
     environment:
       - DEBUG=${DEBUG:-False}
       - DATABASE_URL=postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-quotanic_db}
+      - CELERY_BROKER_URL=${CELERY_BROKER_URL:-redis://redis:6379/0}
+      - CELERY_RESULT_BACKEND=${CELERY_RESULT_BACKEND:-redis://redis:6379/0}
     volumes:
       - ./media:/app/media
     depends_on:
