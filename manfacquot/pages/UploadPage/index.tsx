@@ -130,11 +130,18 @@ export const UploadPage = ({ isInternal = false }: { isInternal?: boolean }) => 
     const handleDirectUpload = async () => {
         try {
             // Get upload URL (or local storage flag)
-            const uploadUrlResponse = await api.getUploadUrl(file.name, file.type);
-            const { upload_url, s3_file_key, use_local } = uploadUrlResponse;
+            const contentType = file.type || 'application/octet-stream';
+            const uploadUrlResponse = await api.getUploadUrl(file.name, contentType);
+            const uploadUrl = uploadUrlResponse.uploadUrl || uploadUrlResponse.upload_url;
+            const s3FileKey = uploadUrlResponse.s3Key || uploadUrlResponse.s3_file_key;
+            const useLocal = Boolean(uploadUrlResponse.use_local);
+
+            if (!uploadUrl || !s3FileKey) {
+                throw new Error('Server did not return a valid upload URL.');
+            }
 
             // Handle local storage differently
-            if (use_local) {
+            if (useLocal) {
                 // For local storage, convert file to base64 and send directly
                 const reader = new FileReader();
                 const fileData = await new Promise((resolve, reject) => {
@@ -146,7 +153,7 @@ export const UploadPage = ({ isInternal = false }: { isInternal?: boolean }) => 
                 // Create design with file data embedded
                 const designData = {
                     design_name: formData.designName,
-                    s3_file_key,
+                    s3_file_key: s3FileKey,
                     file_data: fileData, // Base64 encoded file
                     file_name: file.name,
                     material: formData.material,
@@ -173,10 +180,10 @@ export const UploadPage = ({ isInternal = false }: { isInternal?: boolean }) => 
             }
 
             // Otherwise use S3 flow
-            const uploadResponse = await fetch(upload_url, {
+            const uploadResponse = await fetch(uploadUrl, {
                 method: 'PUT',
                 body: file,
-                headers: { 'Content-Type': file.type }
+                headers: { 'Content-Type': contentType }
             });
 
             if (!uploadResponse.ok) {
@@ -186,7 +193,7 @@ export const UploadPage = ({ isInternal = false }: { isInternal?: boolean }) => 
             // Create design with all form data
             const designData = {
                 design_name: formData.designName,
-                s3_file_key,
+                s3_file_key: s3FileKey,
                 material: formData.material,
                 quantity: parseInt(formData.quantity) || 1,
                 manufacturing_process: formData.manufacturingProcess,

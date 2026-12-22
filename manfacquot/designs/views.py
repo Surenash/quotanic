@@ -17,7 +17,7 @@ from rest_framework import permissions as drf_permissions
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_CAD_EXTENSIONS = {'stl', 'obj', 'step', 'stp', 'iges', 'igs'}
+ALLOWED_CAD_EXTENSIONS = {'stl', 'obj', 'step', 'stp', 'iges', 'igs', 'png', 'jpg', 'jpeg', 'webp'}
 
 
 def _can_read_fbm_design(user, design):
@@ -95,7 +95,10 @@ class DesignUploadURLView(APIView):
 
             return Response({
                 'uploadUrl': presigned_url,
-                's3Key': s3_object_name  # The key the client should use to confirm upload later
+                's3Key': s3_object_name,
+                'upload_url': presigned_url,
+                's3_file_key': s3_object_name,
+                'use_local': False,
             }, status=status.HTTP_200_OK)
 
         except ClientError as e:

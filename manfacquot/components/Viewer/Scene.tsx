@@ -114,7 +114,7 @@ const Scene: React.FC<SceneProps> = ({
     
     if (isViewLocked) {
       targetPosition.current.copy(direction).multiplyScalar(distance);
-    } else if (controls) {
+    } else if (controls && camera?.position) {
       // If unlocked, just adjust the distance of the existing camera position relative to origin
       const currentDir = camera.position.clone().normalize();
       camera.position.copy(currentDir).multiplyScalar(distance);
