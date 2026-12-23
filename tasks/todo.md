@@ -1,37 +1,49 @@
 # Smart View Engineering Workspace Implementation
 
 ## Phase 1: FBM Geometry Tracking & Engine Bug Fixes
-- [ ] `FBM/geometry_analyzer.py`: store `self.overall_analysis = analysis` in `analyze_complete()`
-- [ ] `FBM/FBM_core.py`: add `faces`/`edges` to `MachiningFeature`, `feature_ids` to `MachiningOperation`, populate `faces`/`edges` in all 5 base recognizers
-- [ ] `FBM/FBM_advanced.py`: populate `faces`/`edges` in advanced recognizers, fix internal-only + collinear `_are_coaxial()` in `recognize_counterbores()`, preserve `faces`/`edges` in consolidation loop, re-index `feature_id` sequentially before `PatternRecognizer`, set `op.feature_ids` during aggregation
+- [x] `FBM/geometry_analyzer.py`: store `self.overall_analysis = analysis` in `analyze_complete()`
+- [x] `FBM/FBM_core.py`: add `faces`/`edges` to `MachiningFeature`, `feature_ids` to `MachiningOperation`, populate `faces`/`edges` in all 5 base recognizers
+- [x] `FBM/FBM_advanced.py`: populate `faces`/`edges` in advanced recognizers, fix internal-only + collinear `_are_coaxial()` in `recognize_counterbores()`, preserve `faces`/`edges` in consolidation loop, re-index `feature_id` sequentially before `PatternRecognizer`, set `op.feature_ids` during aggregation
 
 ## Phase 2: Crash-Proof Face-to-Triangle Exporter & Intelligence Modules
-- [ ] Create `designs/feature_mesh.py`: `export_feature_mapped_stl()` using `BRep_Tool.Triangulation` + `TopTools_IndexedMapOfShape` + binary STL + `_features.json` sidecar
-- [ ] Complete `designs/fbm_manufacturing_intelligence.py`: orientation/cylindrical fixes + all 7 methods (`analyze_tooling`, `analyze_material_requirements`, `assess_manufacturing_difficulty`, `plan_quality_control`, `generate_optimization_suggestions`, `identify_cost_savings`, `generate_advanced_insights`)
+- [x] Create `designs/feature_mesh.py`: `export_feature_mapped_stl()` using `BRep_Tool.Triangulation` + `TopTools_IndexedMapOfShape` + binary STL + `_features.json` sidecar
+- [x] Complete `designs/fbm_manufacturing_intelligence.py`: orientation/cylindrical fixes + all 7 methods (`analyze_tooling`, `analyze_material_requirements`, `assess_manufacturing_difficulty`, `plan_quality_control`, `generate_optimization_suggestions`, `identify_cost_savings`, `generate_advanced_insights`)
 
 ## Phase 3: Backend Integration & Serializers
-- [ ] `designs/fbm_integration.py`: `return_planner` option + emit `feature_id`, `feature_ids`, `feature_type` in `extract_operations()`
-- [ ] `designs/tasks.py`: pass `tolerances`, run `export_feature_mapped_stl()` with GLB/STL fallback, upload `_features.json` with `application/json`
-- [ ] `designs/serializers.py` & `quotes/serializers.py`: add `feature_map_url`, `design_thumbnail_url`, `design_feature_map_url`, fix `FBMFeatureSerializer.orientation` to `JSONField`, add `feature_ids` on `FBMOperationSerializer`, expose `fbm_geometry_analysis` and `manufacturing_intelligence`
+- [x] `designs/fbm_integration.py`: `return_planner` option + emit `feature_id`, `feature_ids`, `feature_type` in `extract_operations()`
+- [x] `designs/tasks.py`: pass `tolerances`, run `export_feature_mapped_stl()` with GLB/STL fallback, upload `_features.json` with `application/json`
+- [x] `designs/serializers.py` & `quotes/serializers.py`: add `feature_map_url`, `design_thumbnail_url`, `design_feature_map_url`, fix `FBMFeatureSerializer.orientation` to `JSONField`, add `feature_ids` on `FBMOperationSerializer`, expose `fbm_geometry_analysis` and `manufacturing_intelligence`
 
 ## Phase 4: 3D Viewer Upgrades
-- [ ] `types/types.ts`: export `FeatureMeshEntry`, `FeatureMeshMap`, `ViewerColorMode`, `CameraFocusTarget`
-- [ ] `components/Viewer/Model.tsx`: clone STL geometry safely, `triToFeatureId`, vertex colors (`standard`/`category`/`difficulty`), highlight + hover overlay meshes (no z-fighting), X-Ray mode, click/hover picking (ignore drags)
-- [ ] `components/Viewer/Scene.tsx` & `Viewer.tsx`: forward feature props, capture `<Center>` offset, imperative `OrbitControls` ref, smooth camera fly-to target
+- [x] `types/types.ts`: export `FeatureMeshEntry`, `FeatureMeshMap`, `ViewerColorMode`, `CameraFocusTarget`
+- [x] `components/Viewer/Model.tsx`: clone STL geometry safely, `triToFeatureId`, vertex colors (`standard`/`category`/`difficulty`), highlight + hover overlay meshes (no z-fighting), X-Ray mode, click/hover picking (ignore drags)
+- [x] `components/Viewer/Scene.tsx` & `Viewer.tsx`: forward feature props, capture `<Center>` offset, imperative `OrbitControls` ref, smooth camera fly-to target
 
 ## Phase 5: Smart View Workspace & Entry Points
-- [ ] `utils/api.ts`: export `resolveMediaUrl()` respecting `VITE_API_BASE_URL`
-- [ ] Create `pages/SmartViewPage/{types.ts, featureUtils.ts, LeftFeaturePanel.tsx, FeatureDetailDrawer.tsx, RightInsightsPanel.tsx, index.tsx}`
-- [ ] Wire `router/routes.tsx`, `components.tsx` (`FileViewerModal`, `QuoteRequestsPage`, `InternalQuotationsPage`, `CustomerDesignsPage`), and `pages/DesignQuotationsPage/index.tsx`
+- [x] `utils/api.ts`: export `resolveMediaUrl()` respecting `VITE_API_BASE_URL`
+- [x] Create `pages/SmartViewPage/{types.ts, featureUtils.ts, LeftFeaturePanel.tsx, FeatureDetailDrawer.tsx, RightInsightsPanel.tsx, index.tsx}`
+- [x] Wire `router/routes.tsx`, `components.tsx` (`FileViewerModal`, `QuoteRequestsPage`, `InternalQuotationsPage`, `CustomerDesignsPage`), and `pages/DesignQuotationsPage/index.tsx`
 
 ## Phase 6: Local Testing & Build
-- [ ] Create `designs/test_smart_view.py` and run targeted Django tests (100% pass)
-- [ ] Run `py_compile`, `npx tsc --noEmit` check on touched files, `VITE_API_BASE_URL="" npm run build`, zip `dist.zip`, commit & push
+- [x] Create `designs/test_smart_view.py` and run targeted Django tests (100% pass)
+- [x] Run `py_compile`, `npx tsc --noEmit` check on touched files, `VITE_API_BASE_URL="" npm run build`, zip `dist.zip`, commit & push (`762e6da`)
 
 ## Phase 7: Deploy, Re-Analyze Live Design & Verify End-to-End
-- [ ] Rebuild & restart EC2 `web`/`celery`; deploy Amplify `dist.zip`
-- [ ] Re-run FBM + feature-mapped STL + intelligence + thumbnail on `c50cc956-b323-4b73-b478-0a06864187ca`
-- [ ] Verify live HTTPS endpoints for both Customer and Manufacturer accounts + S3 triangle parity + Amplify bundle
+- [x] Rebuild & restart EC2 `web`/`celery`; deploy Amplify `dist.zip` (Job 4 `SUCCEED`)
+- [x] Re-run FBM + feature-mapped STL + intelligence + thumbnail on `c50cc956-b323-4b73-b478-0a06864187ca`
+- [x] Verify live HTTPS endpoints for both Customer and Manufacturer accounts + S3 triangle parity + Amplify bundle
+
+## Smart View Review
+- **Local Verification:** `designs/test_smart_view.py` + all 4 audit suites (`accounts`, `designs`, `quotes`, `orders`) → **23/23 passed** (`6.703s`, `System check identified no issues`). `py_compile` passed on all 10 modified Python files. Zero TypeScript errors in `pages/SmartViewPage/*`. `VITE_API_BASE_URL="" npm run build` succeeded (`6.53s`).
+- **Live STEP Backfill (`c50cc956-b323-4b73-b478-0a06864187ca`, `test`, `Aluminum 6061`):**
+  - FBM analysis: **1.382s**, **229** features, **33** aggregated operations (all 33 with non-empty `feature_ids`), **21** patterns, `fbm_geometry_analysis` populated with **7** keys.
+  - Feature-mapped mesh export: **0.451s**, **229/229** features mapped, **10,938** triangles (`_view.stl` == `_features.json`).
+  - Manufacturing intelligence: `available: true`, difficulty **3.88 (`Moderate`)**, **40** critical QC dimensions, **11** specialty tools (`$78.90`), **35%** est. time savings, **3** cost opportunities.
+  - Existing `quoted` status and quote (`$1,758.60`) preserved untouched.
+- **Live HTTPS End-to-End (`https://main.d1gjel9uwtkr4.amplifyapp.com`):**
+  - Both `test_customer@quotanic.com` and `test_mfg@quotanic.com` returned `200 OK` on design detail, `fbm-analysis`, `fbm-intelligence`, and `quotes`.
+  - S3 presigned URLs (with Amplify `Origin` header) returned `200 OK` with `Access-Control-Allow-Origin: *`: `_features.json` (`application/json`, 32,310 B, 229 features), `_view.stl` (546,984 B, 10,938 triangles exact match), `_thumb.png` (`image/png`, valid PNG header, 5,210 B).
+  - Amplify live bundle verified: `index.html` → `/assets/index-BI0GXgf5.js` (contains `/smart-view/` route) → lazy Smart View chunk `/assets/index-BGtIrLLv.js` (`200 OK`, 69,718 B) and `/assets/index-BniYglf3.js` (`200 OK`, 7,297 B).
 
 ---
 
@@ -93,4 +105,4 @@
 - [ ] **AWS EC2 / SG actions**: close port `8000` in `sg-065620d50b8259e1b`, add 4 GB swapfile / upgrade `t3.micro` → `t3.small`/`t3.medium`, configure daily `pg_dump` cron backup to S3, move `aws_deployment.md` out of public repo
 - [ ] **Branch/PR cleanup (P3)**: delete `feature/fbm-integration`, close stale PR #2, close PR #4 after `xvfb` deploy, rebase PR #3 and remove its IDOR change, enable branch protection on `main`
 - [ ] **Monorepo refactor (P3)**: delete `"front end "`, build logs, `fbm_core_found*.py`, `cost_breakdown_modal.tsx`, `manufacturer_settings_component.tsx`, `Viewer/index.tsx.old`; split `components.tsx` and separate `backend/`/`frontend/`
-- [ ] **Truncated FBM intelligence methods**: 6 stub methods in `designs/fbm_manufacturing_intelligence.py` were committed already truncated (no git history to restore from) — requires a new feature spec if full implementation is desired
+- [x] **Truncated FBM intelligence methods**: completed all 7 methods in `designs/fbm_manufacturing_intelligence.py` as part of Smart View implementation (`762e6da`)
