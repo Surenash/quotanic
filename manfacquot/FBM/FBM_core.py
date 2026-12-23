@@ -141,6 +141,8 @@ class MachiningFeature:
     accessibility: str = 'Top'
     surface_finish_required: str = 'Standard'
     tolerance: str = 'Standard'
+    faces: List[Any] = field(default_factory=list)
+    edges: List[Any] = field(default_factory=list)
 
 @dataclass
 class MachiningOperation:
@@ -162,16 +164,20 @@ class MachiningOperation:
     spindle_speed: float = 0.0 # RPM
     coolant: str = 'Flood'
     notes: str = ''
+    feature_ids: List[int] = field(default_factory=list)
 
     def to_dict(self) -> Dict:
         """Convert operation to dictionary for JSON export"""
         feat_type = getattr(self.feature, 'feature_type', None)
         feat_type_str = feat_type.value if hasattr(feat_type, 'value') else (str(feat_type) if feat_type is not None else None)
+        single_fid = getattr(self.feature, 'feature_id', None)
+        resolved_fids = list(self.feature_ids) if self.feature_ids else ([single_fid] if single_fid is not None else [])
         return {
             'operation_id': self.operation_id,
             'name': self.operation_name,
             'operation_name': self.operation_name,
-            'feature_id': getattr(self.feature, 'feature_id', None),
+            'feature_id': single_fid,
+            'feature_ids': resolved_fids,
             'feature_type': feat_type_str,
             'strategy': self.strategy.value if hasattr(self.strategy, 'value') else str(self.strategy),
             'tool_type': self.tool_type.value if hasattr(self.tool_type, 'value') else str(self.tool_type),
@@ -277,11 +283,13 @@ class FeatureRecognitionEngine:
                         'total_depth': face_depth,
                         'total_area': face_area,
                         'direction': direction,
-                        'location': location
+                        'location': location,
+                        'faces': [topo_face],
                     }
                 else:
                     detected_holes[hole_key]['total_depth'] += face_depth
                     detected_holes[hole_key]['total_area'] += face_area
+                    detected_holes[hole_key]['faces'].append(topo_face)
                     
             explorer.Next()
             
@@ -297,7 +305,8 @@ class FeatureRecognitionEngine:
                 depth=round(data['total_depth'], 2),
                 area=round(data['total_area'], 2),
                 orientation={'x': round(direction.X(), 3), 'y': round(direction.Y(), 3), 'z': round(direction.Z(), 3)},
-                accessibility=self._determine_accessibility(direction)
+                accessibility=self._determine_accessibility(direction),
+                faces=data['faces'],
             )
             holes.append(feature)
             self.feature_counter += 1
@@ -356,11 +365,12 @@ class FeatureRecognitionEngine:
         explorer = TopExp_Explorer(self.shape, TopAbs_FACE)
         while explorer.More():
             face = explorer.Current()
-            adaptor = BRepAdaptor_Surface(topods_Face(face))
+            topo_face = topods_Face(face)
+            adaptor = BRepAdaptor_Surface(topo_face)
             
             if adaptor.GetType() == GeomAbs_Plane:
                 props = GProp_GProps()
-                brepgprop_SurfaceProperties(topods_Face(face), props)
+                brepgprop_SurfaceProperties(topo_face, props)
                 area = props.Mass()
                 
                 plane = adaptor.Plane()
@@ -369,7 +379,7 @@ class FeatureRecognitionEngine:
                 # Identify internal planar faces (pockets) based on area and Z-orientation
                 if area < 5000 and abs(normal.Z()) > 0.7:
                     bbox = Bnd_Box()
-                    brepbndlib_Add(topods_Face(face), bbox)
+                    brepbndlib_Add(topo_face, bbox)
                     xmin, ymin, zmin, xmax, ymax, zmax = bbox.Get()
                     
                     width = xmax - xmin
@@ -392,7 +402,8 @@ class FeatureRecognitionEngine:
                         area=area,
                         depth=10.0, # Heuristic default
                         orientation={'x': normal.X(), 'y': normal.Y(), 'z': normal.Z()},
-                        accessibility=self._determine_accessibility(normal)
+                        accessibility=self._determine_accessibility(normal),
+                        faces=[topo_face],
                     )
                     pockets.append(feature)
                     self.feature_counter += 1
@@ -407,11 +418,12 @@ class FeatureRecognitionEngine:
         explorer = TopExp_Explorer(self.shape, TopAbs_FACE)
         while explorer.More():
             face = explorer.Current()
-            adaptor = BRepAdaptor_Surface(topods_Face(face))
+            topo_face = topods_Face(face)
+            adaptor = BRepAdaptor_Surface(topo_face)
             
             if adaptor.GetType() == GeomAbs_Plane:
                 props = GProp_GProps()
-                brepgprop_SurfaceProperties(topods_Face(face), props)
+                brepgprop_SurfaceProperties(topo_face, props)
                 area = props.Mass()
                 
                 if area > 5000: # Threshold for "Large" face
@@ -424,7 +436,8 @@ class FeatureRecognitionEngine:
                         geometry={'plane': plane, 'normal': normal},
                         area=area,
                         orientation={'x': normal.X(), 'y': normal.Y(), 'z': normal.Z()},
-                        accessibility=self._determine_accessibility(normal)
+                        accessibility=self._determine_accessibility(normal),
+                        faces=[topo_face],
                     )
                     faces.append(feature)
                     self.feature_counter += 1
@@ -439,12 +452,13 @@ class FeatureRecognitionEngine:
         explorer = TopExp_Explorer(self.shape, TopAbs_FACE)
         while explorer.More():
             face = explorer.Current()
-            adaptor = BRepAdaptor_Surface(topods_Face(face))
+            topo_face = topods_Face(face)
+            adaptor = BRepAdaptor_Surface(topo_face)
             surf_type = adaptor.GetType()
             
             if surf_type in (GeomAbs_BSplineSurface, GeomAbs_Sphere, GeomAbs_Torus):
                 props = GProp_GProps()
-                brepgprop_SurfaceProperties(topods_Face(face), props)
+                brepgprop_SurfaceProperties(topo_face, props)
                 area = props.Mass()
                 
                 feature = MachiningFeature(
@@ -453,7 +467,8 @@ class FeatureRecognitionEngine:
                     geometry={'surface_type': str(surf_type)},
                     area=area,
                     accessibility='Multi-axis',
-                    surface_finish_required='Fine'
+                    surface_finish_required='Fine',
+                    faces=[topo_face],
                 )
                 surfaces.append(feature)
                 self.feature_counter += 1
@@ -468,7 +483,8 @@ class FeatureRecognitionEngine:
         explorer = TopExp_Explorer(self.shape, TopAbs_EDGE)
         while explorer.More():
             edge = explorer.Current()
-            adaptor = BRepAdaptor_Curve(topods_Edge(edge))
+            topo_edge = topods_Edge(edge)
+            adaptor = BRepAdaptor_Curve(topo_edge)
             
             if adaptor.GetType() == GeomAbs_Circle:
                 circle = adaptor.Circle()
@@ -480,7 +496,8 @@ class FeatureRecognitionEngine:
                         feature_type=FeatureType.FILLET,
                         geometry={'radius': radius},
                         diameter=2 * radius,
-                        surface_finish_required='Fine'
+                        surface_finish_required='Fine',
+                        edges=[topo_edge],
                     )
                     features.append(feature)
                     self.feature_counter += 1

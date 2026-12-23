@@ -2,7 +2,7 @@ import React, { Suspense, useState, useCallback, useRef } from 'react';
 import { Canvas } from '@react-three/fiber';
 import Scene from './Scene';
 import Loader from './Loader';
-import { ViewPreset, SupportedExtensions } from '../../types/types';
+import { ViewPreset, SupportedExtensions, FeatureMeshMap, ViewerColorMode, CameraFocusTarget } from '../../types/types';
 import * as Icons from './Icons';
 
 interface ViewerProps {
@@ -17,6 +17,16 @@ interface ViewerProps {
   lowQuality?: boolean;
   children?: React.ReactNode;
   onLoadComplete?: () => void;
+  featureMap?: FeatureMeshMap | null;
+  highlightedFeatureIds?: number[];
+  hoveredFeatureId?: number | null;
+  featureCategoryColors?: Record<number, string>;
+  featureDifficultyMap?: Record<number, number>;
+  colorMode?: ViewerColorMode;
+  xrayMode?: boolean;
+  focusTarget?: CameraFocusTarget | null;
+  onFeatureClick?: (featureId: number | null) => void;
+  onFeatureHover?: (featureId: number | null) => void;
 }
 
 // Sidebar Panel Types
@@ -33,7 +43,17 @@ const Viewer: React.FC<ViewerProps> = ({
   hideSidebar = false,
   lowQuality = false,
   children,
-  onLoadComplete 
+  onLoadComplete,
+  featureMap,
+  highlightedFeatureIds,
+  hoveredFeatureId,
+  featureCategoryColors,
+  featureDifficultyMap,
+  colorMode,
+  xrayMode,
+  focusTarget,
+  onFeatureClick,
+  onFeatureHover,
 }) => {
   // --- STATE ---
   const [activePanel, setActivePanel] = useState<PanelType>(null);
@@ -314,6 +334,16 @@ const Viewer: React.FC<ViewerProps> = ({
                 showAxes={showAxes}
                 resetKey={resetKey}
                 onLoadComplete={onLoadComplete}
+                featureMap={featureMap}
+                highlightedFeatureIds={highlightedFeatureIds}
+                hoveredFeatureId={hoveredFeatureId}
+                featureCategoryColors={featureCategoryColors}
+                featureDifficultyMap={featureDifficultyMap}
+                colorMode={colorMode}
+                xrayMode={xrayMode}
+                focusTarget={focusTarget}
+                onFeatureClick={onFeatureClick}
+                onFeatureHover={onFeatureHover}
               />
             </Canvas>
           </Suspense>

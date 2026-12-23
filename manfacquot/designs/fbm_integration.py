@@ -84,12 +84,13 @@ class FBMAnalyzer:
         if not _load_fbm_modules():
             raise RuntimeError("FBM system is not available. Check FBM module imports.")
     
-    def analyze_file(self, file_path: str) -> Dict:
+    def analyze_file(self, file_path: str, return_planner: bool = False):
         """
         Run complete FBM analysis on CAD file
         
         Args:
             file_path: Path to STEP/IGES file
+            return_planner: If True, returns (analysis_result, planner) tuple
             
         Returns:
             Dict containing:
@@ -122,17 +123,22 @@ class FBMAnalyzer:
             }
             
             logger.info(f"FBM analysis completed: {analysis_result['summary']}")
+            if return_planner:
+                return analysis_result, planner
             return analysis_result
             
         except Exception as e:
             logger.error(f"FBM analysis failed: {e}", exc_info=True)
-            return {
+            err_result = {
                 'fbm_available': False,
                 'error': str(e),
                 'features': [],
                 'operations': [],
                 'patterns': []
             }
+            if return_planner:
+                return err_result, None
+            return err_result
     
     def extract_features(self, features: List) -> List[Dict]:
         """
@@ -211,9 +217,24 @@ class FBMAnalyzer:
         result = []
         
         for op in operations:
+            feat = getattr(op, 'feature', None)
+            feat_id = getattr(feat, 'feature_id', None) if feat is not None else None
+            feat_type = getattr(feat, 'feature_type', None) if feat is not None else None
+            feat_type_str = feat_type.value if hasattr(feat_type, 'value') else (str(feat_type) if feat_type is not None else None)
+            raw_fids = getattr(op, 'feature_ids', None)
+            if raw_fids:
+                resolved_fids = sorted({int(x) for x in raw_fids if x is not None})
+            elif feat_id is not None:
+                resolved_fids = [int(feat_id)]
+            else:
+                resolved_fids = []
+
             op_data = {
                 'operation_id': op.operation_id,
                 'operation_name': op.operation_name,
+                'feature_id': int(feat_id) if feat_id is not None else None,
+                'feature_ids': resolved_fids,
+                'feature_type': feat_type_str,
                 'strategy': op.strategy.value if hasattr(op.strategy, 'value') else str(op.strategy),
                 'tool_type': op.tool_type.value if hasattr(op.tool_type, 'value') else str(op.tool_type),
                 'tool_diameter': float(op.tool_diameter),

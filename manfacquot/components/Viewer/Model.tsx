@@ -1,15 +1,24 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { useLoader, useFrame } from '@react-three/fiber';
 import { Center, useGLTF } from '@react-three/drei';
 import * as THREE from 'three';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader';
-import { SupportedExtensions } from '../../types/types';
+import { FeatureMeshMap, SupportedExtensions, ViewerColorMode } from '../../types/types';
 
 interface ModelComponentProps {
   url: string;
   viewportMode: 'solid' | 'wireframe';
   materialOverride: { color: string, isOverride: boolean };
+  featureMap?: FeatureMeshMap | null;
+  highlightedFeatureIds?: number[];
+  hoveredFeatureId?: number | null;
+  featureCategoryColors?: Record<number, string>;
+  featureDifficultyMap?: Record<number, number>;
+  colorMode?: ViewerColorMode;
+  xrayMode?: boolean;
+  onFeatureClick?: (featureId: number | null) => void;
+  onFeatureHover?: (featureId: number | null) => void;
 }
 
 const disposeObject3D = (root: THREE.Object3D | null | undefined) => {
@@ -48,35 +57,371 @@ const applyMaterialSettings = (obj: any, mode: string, override: any) => {
   });
 };
 
+const difficultyToColor = (score: number, out: THREE.Color) => {
+  // Smooth heatmap: 1 (green) -> 4 (yellow-lime) -> 6.5 (orange) -> 10 (red)
+  const clamped = Math.max(1, Math.min(10, score));
+  if (clamped < 4) {
+    const t = (clamped - 1) / 3;
+    out.set('#22c55e').lerp(new THREE.Color('#eab308'), t);
+  } else if (clamped < 7) {
+    const t = (clamped - 4) / 3;
+    out.set('#eab308').lerp(new THREE.Color('#f97316'), t);
+  } else {
+    const t = (clamped - 7) / 3;
+    out.set('#f97316').lerp(new THREE.Color('#ef4444'), t);
+  }
+  return out;
+};
+
+const buildOverlayGeometry = (
+  source: THREE.BufferGeometry,
+  featureMap: FeatureMeshMap | null | undefined,
+  featureIds: number[]
+): THREE.BufferGeometry | null => {
+  if (!featureMap || featureIds.length === 0) return null;
+  const posAttr = source.getAttribute('position');
+  const normAttr = source.getAttribute('normal');
+  if (!posAttr) return null;
+  const totalTris = Math.floor(posAttr.count / 3);
+
+  const uniqueRanges: [number, number][] = [];
+  featureIds.forEach((fid) => {
+    const entry = featureMap.features?.[String(fid)];
+    if (!entry?.tri_ranges) return;
+    entry.tri_ranges.forEach(([s, e]) => {
+      const start = Math.max(0, Math.min(totalTris, s));
+      const end = Math.max(start, Math.min(totalTris, e));
+      if (end > start) uniqueRanges.push([start, end]);
+    });
+  });
+  if (uniqueRanges.length === 0) return null;
+
+  // Deduplicate/merge overlapping triangle ranges so shared faces are never drawn twice
+  uniqueRanges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: [number, number][] = [uniqueRanges[0]];
+  for (let i = 1; i < uniqueRanges.length; i++) {
+    const [s, e] = uniqueRanges[i];
+    const last = merged[merged.length - 1];
+    if (s <= last[1]) {
+      if (e > last[1]) last[1] = e;
+    } else {
+      merged.push([s, e]);
+    }
+  }
+
+  let triCount = 0;
+  for (const [s, e] of merged) triCount += e - s;
+  if (triCount === 0) return null;
+
+  const positions = new Float32Array(triCount * 9);
+  const normals = normAttr ? new Float32Array(triCount * 9) : null;
+  const posArr = posAttr.array as Float32Array;
+  const normArr = normAttr ? (normAttr.array as Float32Array) : null;
+
+  let writeOffset = 0;
+  for (const [s, e] of merged) {
+    const srcStart = s * 9;
+    const srcEnd = e * 9;
+    positions.set(posArr.subarray(srcStart, srcEnd), writeOffset);
+    if (normals && normArr) {
+      normals.set(normArr.subarray(srcStart, srcEnd), writeOffset);
+    }
+    writeOffset += srcEnd - srcStart;
+  }
+
+  const overlay = new THREE.BufferGeometry();
+  overlay.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  if (normals) {
+    overlay.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  } else {
+    overlay.computeVertexNormals();
+  }
+  return overlay;
+};
+
 // STL Loader Component
-const STLModel: React.FC<ModelComponentProps> = ({ url, viewportMode, materialOverride }) => {
-  const geometry = useLoader(STLLoader, url, (loader) => {
+const STLModel: React.FC<ModelComponentProps> = ({
+  url,
+  viewportMode,
+  materialOverride,
+  featureMap = null,
+  highlightedFeatureIds = [],
+  hoveredFeatureId = null,
+  featureCategoryColors = {},
+  featureDifficultyMap = {},
+  colorMode = 'standard',
+  xrayMode = false,
+  onFeatureClick,
+  onFeatureHover,
+}) => {
+  const loadedGeometry = useLoader(STLLoader, url, (loader) => {
     loader.setCrossOrigin('anonymous');
   });
+
+  // Clone cached geometry so attaching color attributes / disposing never corrupts useLoader's cache
+  const baseGeometry = useMemo(() => {
+    const cloned = loadedGeometry.clone();
+    if (!cloned.getAttribute('normal')) {
+      cloned.computeVertexNormals();
+    }
+    return cloned;
+  }, [loadedGeometry]);
+
   const materialRef = useRef<THREE.MeshStandardMaterial>(null);
+  const pointerDownPos = useRef<{ x: number; y: number } | null>(null);
+  const lastHoveredRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
-      geometry.dispose();
+      baseGeometry.dispose();
       materialRef.current?.dispose();
     };
-  }, [geometry]);
+  }, [baseGeometry]);
 
-  useFrame(() => {
-    if (materialRef.current) {
-      materialRef.current.wireframe = viewportMode === 'wireframe';
-      if (materialOverride.isOverride) {
-        materialRef.current.color.set(materialOverride.color);
-      } else {
-        materialRef.current.color.set('#3b82f6');
+  // Build triangle -> feature_id picking table (smallest feature wins when faces overlap)
+  const triToFeatureId = useMemo(() => {
+    const posAttr = baseGeometry.getAttribute('position');
+    const totalTris = posAttr ? Math.floor(posAttr.count / 3) : 0;
+    const table = new Int32Array(totalTris).fill(-1);
+    if (!featureMap?.features || totalTris === 0) return table;
+
+    const entries = Object.entries(featureMap.features)
+      .map(([k, v]) => ({ fid: parseInt(k, 10), entry: v }))
+      .filter((x) => Number.isFinite(x.fid) && Array.isArray(x.entry?.tri_ranges))
+      // Paint largest features first so smaller holes/fillets override them on click/hover
+      .sort((a, b) => (b.entry.tri_count || 0) - (a.entry.tri_count || 0));
+
+    for (const { fid, entry } of entries) {
+      for (const [s, e] of entry.tri_ranges) {
+        const start = Math.max(0, Math.min(totalTris, s));
+        const end = Math.max(start, Math.min(totalTris, e));
+        for (let t = start; t < end; t++) {
+          table[t] = fid;
+        }
       }
     }
-  });
+    return table;
+  }, [baseGeometry, featureMap]);
+
+  const hasVertexColors = Boolean(featureMap && !materialOverride.isOverride);
+  const hasHighlight = highlightedFeatureIds.length > 0;
+
+  // Update vertex colors only when colorMode / map / selection changes (never inside useFrame)
+  useEffect(() => {
+    if (!hasVertexColors) {
+      if (baseGeometry.getAttribute('color')) {
+        baseGeometry.deleteAttribute('color');
+      }
+      return;
+    }
+
+    const posAttr = baseGeometry.getAttribute('position');
+    const totalTris = posAttr ? Math.floor(posAttr.count / 3) : 0;
+    if (totalTris === 0) return;
+
+    let colorAttr = baseGeometry.getAttribute('color') as THREE.BufferAttribute | undefined;
+    if (!colorAttr || colorAttr.count !== posAttr.count) {
+      colorAttr = new THREE.BufferAttribute(new Float32Array(posAttr.count * 3), 3);
+      baseGeometry.setAttribute('color', colorAttr);
+    }
+
+    const colors = colorAttr.array as Float32Array;
+    const baseColor = new THREE.Color(hasHighlight && colorMode === 'standard' ? '#334155' : '#4b7bec');
+    const unmappedColor = new THREE.Color(hasHighlight ? '#334155' : '#475569');
+    const tmp = new THREE.Color();
+
+    // Pre-fill all vertices with base/unmapped color
+    const fillColor = colorMode === 'standard' ? baseColor : unmappedColor;
+    for (let v = 0; v < posAttr.count; v++) {
+      const o = v * 3;
+      colors[o] = fillColor.r;
+      colors[o + 1] = fillColor.g;
+      colors[o + 2] = fillColor.b;
+    }
+
+    if (colorMode === 'category' || colorMode === 'difficulty') {
+      for (let t = 0; t < totalTris; t++) {
+        const fid = triToFeatureId[t];
+        if (fid < 0) continue;
+        if (colorMode === 'category') {
+          const hex = featureCategoryColors[fid];
+          if (!hex) continue;
+          tmp.set(hex);
+        } else {
+          const score = featureDifficultyMap[fid];
+          if (typeof score !== 'number' || !Number.isFinite(score)) continue;
+          difficultyToColor(score, tmp);
+        }
+        const o = t * 9;
+        colors[o] = colors[o + 3] = colors[o + 6] = tmp.r;
+        colors[o + 1] = colors[o + 4] = colors[o + 7] = tmp.g;
+        colors[o + 2] = colors[o + 5] = colors[o + 8] = tmp.b;
+      }
+    }
+
+    colorAttr.needsUpdate = true;
+    if (materialRef.current) {
+      materialRef.current.needsUpdate = true;
+    }
+  }, [
+    baseGeometry,
+    hasVertexColors,
+    hasHighlight,
+    colorMode,
+    triToFeatureId,
+    featureCategoryColors,
+    featureDifficultyMap,
+  ]);
+
+  // Selected feature overlay geometry (always opaque with polygonOffset to avoid z-fighting)
+  const highlightGeometry = useMemo(
+    () => buildOverlayGeometry(baseGeometry, featureMap, highlightedFeatureIds),
+    [baseGeometry, featureMap, highlightedFeatureIds]
+  );
+
+  // Hovered feature overlay geometry (skip if already in selected set)
+  const hoverIds = useMemo(() => {
+    if (hoveredFeatureId === null || hoveredFeatureId === undefined) return [];
+    if (highlightedFeatureIds.includes(hoveredFeatureId)) return [];
+    return [hoveredFeatureId];
+  }, [hoveredFeatureId, highlightedFeatureIds]);
+
+  const hoverGeometry = useMemo(
+    () => buildOverlayGeometry(baseGeometry, featureMap, hoverIds),
+    [baseGeometry, featureMap, hoverIds]
+  );
+
+  useEffect(() => {
+    return () => {
+      highlightGeometry?.dispose();
+    };
+  }, [highlightGeometry]);
+
+  useEffect(() => {
+    return () => {
+      hoverGeometry?.dispose();
+    };
+  }, [hoverGeometry]);
+
+  useEffect(() => {
+    if (materialRef.current) {
+      materialRef.current.wireframe = viewportMode === 'wireframe';
+      materialRef.current.transparent = xrayMode;
+      materialRef.current.opacity = xrayMode ? 0.22 : 1.0;
+      materialRef.current.depthWrite = !xrayMode;
+      materialRef.current.vertexColors = hasVertexColors;
+      materialRef.current.color.set(
+        materialOverride.isOverride
+          ? materialOverride.color
+          : hasVertexColors
+            ? '#ffffff'
+            : '#3b82f6'
+      );
+      materialRef.current.needsUpdate = true;
+    }
+  }, [viewportMode, xrayMode, hasVertexColors, materialOverride.isOverride, materialOverride.color]);
+
+  const handlePointerDown = (e: any) => {
+    pointerDownPos.current = { x: e.clientX, y: e.clientY };
+  };
+
+  const handleClick = (e: any) => {
+    if (!onFeatureClick || !featureMap) return;
+    if (pointerDownPos.current) {
+      const dx = e.clientX - pointerDownPos.current.x;
+      const dy = e.clientY - pointerDownPos.current.y;
+      if (Math.hypot(dx, dy) > 5) return; // Ignore orbit drags
+    }
+    e.stopPropagation();
+    const faceIdx = e.faceIndex;
+    if (typeof faceIdx === 'number' && faceIdx >= 0 && faceIdx < triToFeatureId.length) {
+      const fid = triToFeatureId[faceIdx];
+      onFeatureClick(fid >= 0 ? fid : null);
+    } else {
+      onFeatureClick(null);
+    }
+  };
+
+  const handlePointerMove = (e: any) => {
+    if (!onFeatureHover || !featureMap) return;
+    e.stopPropagation();
+    const faceIdx = e.faceIndex;
+    const fid =
+      typeof faceIdx === 'number' && faceIdx >= 0 && faceIdx < triToFeatureId.length
+        ? triToFeatureId[faceIdx]
+        : -1;
+    const nextHover = fid >= 0 ? fid : null;
+    if (lastHoveredRef.current !== nextHover) {
+      lastHoveredRef.current = nextHover;
+      onFeatureHover(nextHover);
+      document.body.style.cursor = nextHover !== null ? 'pointer' : 'auto';
+    }
+  };
+
+  const handlePointerOut = () => {
+    if (lastHoveredRef.current !== null) {
+      lastHoveredRef.current = null;
+      onFeatureHover?.(null);
+    }
+    document.body.style.cursor = 'auto';
+  };
 
   return (
-    <mesh geometry={geometry} castShadow receiveShadow>
-      <meshStandardMaterial ref={materialRef} color="#3b82f6" metalness={0.6} roughness={0.4} />
-    </mesh>
+    <group>
+      <mesh
+        geometry={baseGeometry}
+        castShadow={!xrayMode}
+        receiveShadow={!xrayMode}
+        onPointerDown={handlePointerDown}
+        onClick={handleClick}
+        onPointerMove={handlePointerMove}
+        onPointerOut={handlePointerOut}
+      >
+        <meshStandardMaterial
+          ref={materialRef}
+          color={materialOverride.isOverride ? materialOverride.color : hasVertexColors ? '#ffffff' : '#3b82f6'}
+          vertexColors={hasVertexColors}
+          metalness={0.45}
+          roughness={0.42}
+          transparent={xrayMode}
+          opacity={xrayMode ? 0.22 : 1.0}
+          depthWrite={!xrayMode}
+          side={xrayMode ? THREE.DoubleSide : THREE.FrontSide}
+        />
+      </mesh>
+
+      {hoverGeometry && (
+        <mesh geometry={hoverGeometry} renderOrder={2} raycast={() => null}>
+          <meshStandardMaterial
+            color="#22d3ee"
+            emissive="#083344"
+            emissiveIntensity={0.65}
+            metalness={0.3}
+            roughness={0.35}
+            polygonOffset
+            polygonOffsetFactor={-1}
+            polygonOffsetUnits={-1}
+            side={THREE.DoubleSide}
+          />
+        </mesh>
+      )}
+
+      {highlightGeometry && (
+        <mesh geometry={highlightGeometry} renderOrder={3} raycast={() => null}>
+          <meshStandardMaterial
+            color="#facc15"
+            emissive="#713f12"
+            emissiveIntensity={0.75}
+            metalness={0.35}
+            roughness={0.3}
+            polygonOffset
+            polygonOffsetFactor={-2}
+            polygonOffsetUnits={-2}
+            side={THREE.DoubleSide}
+          />
+        </mesh>
+      )}
+    </group>
   );
 };
 
@@ -112,13 +457,38 @@ const GLTFModel: React.FC<ModelComponentProps> = ({ url, viewportMode, materialO
 interface ModelProps {
   modelUrl: string;
   fileExtension: SupportedExtensions;
-  onLoad: (payload: { boundingBox: THREE.Box3 }) => void;
+  onLoad: (payload: { boundingBox: THREE.Box3; center?: THREE.Vector3 }) => void;
   viewportMode: 'solid' | 'wireframe';
   materialOverride: { color: string, isOverride: boolean };
   animation: any;
+  featureMap?: FeatureMeshMap | null;
+  highlightedFeatureIds?: number[];
+  hoveredFeatureId?: number | null;
+  featureCategoryColors?: Record<number, string>;
+  featureDifficultyMap?: Record<number, number>;
+  colorMode?: ViewerColorMode;
+  xrayMode?: boolean;
+  onFeatureClick?: (featureId: number | null) => void;
+  onFeatureHover?: (featureId: number | null) => void;
 }
 
-const Model: React.FC<ModelProps> = ({ modelUrl, fileExtension, onLoad, viewportMode, materialOverride, animation }) => {
+const Model: React.FC<ModelProps> = ({
+  modelUrl,
+  fileExtension,
+  onLoad,
+  viewportMode,
+  materialOverride,
+  animation,
+  featureMap,
+  highlightedFeatureIds,
+  hoveredFeatureId,
+  featureCategoryColors,
+  featureDifficultyMap,
+  colorMode,
+  xrayMode,
+  onFeatureClick,
+  onFeatureHover,
+}) => {
   const groupRef = useRef<THREE.Group>(null);
 
   useFrame((state) => {
@@ -136,7 +506,6 @@ const Model: React.FC<ModelProps> = ({ modelUrl, fileExtension, onLoad, viewport
     // Procedural Animations
     switch (animation.type) {
       case 'rotate':
-        // Continuous rotation based on speed sliders
         group.rotation.x += t * animation.speed[0];
         group.rotation.y += t * animation.speed[1];
         group.rotation.z += t * animation.speed[2];
@@ -164,7 +533,20 @@ const Model: React.FC<ModelProps> = ({ modelUrl, fileExtension, onLoad, viewport
   });
 
   const renderLoader = () => {
-    const props = { url: modelUrl, viewportMode, materialOverride };
+    const props = {
+      url: modelUrl,
+      viewportMode,
+      materialOverride,
+      featureMap,
+      highlightedFeatureIds,
+      hoveredFeatureId,
+      featureCategoryColors,
+      featureDifficultyMap,
+      colorMode,
+      xrayMode,
+      onFeatureClick,
+      onFeatureHover,
+    };
     const cleanExt = String(fileExtension || '').split('?')[0].split('#')[0].toLowerCase();
     switch (cleanExt) {
       case 'stl': return <STLModel {...props} />;

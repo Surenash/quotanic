@@ -18,7 +18,7 @@ try:
     if FBM_DIR not in sys.path:
         sys.path.insert(0, FBM_DIR)
     
-    from tool_library import tool_library, ToolType
+    from tool_library import tool_library, ToolType, ToolMaterial
     from material_database import material_db, MaterialType
     from toolpath_optimizer import toolpath_optimizer
     from quality_control import quality_controller
@@ -159,7 +159,129 @@ class FBMManufacturingIntelligence:
         # We allow running without full FBM modules for partial logic (the decision tree)
         pass # if not FBM_INTELLIGENCE_AVAILABLE: logger.warning("FBM modules missing, some deep analysis will be simulated.")
     
-    def determine_manufacturing_requirements(self, geometric_data: Dict, material: str, quantity: int) -> Dict:
+    def _orientation_axis(self, orient) -> str:
+        """Normalize orientation (string or {x,y,z} dict) to a canonical axis label."""
+        if isinstance(orient, str):
+            val = orient.strip().upper().lstrip('+-')
+            return val if val in ('X', 'Y', 'Z') else orient
+        if isinstance(orient, dict):
+            try:
+                x = abs(float(orient.get('x', 0.0)))
+                y = abs(float(orient.get('y', 0.0)))
+                z = abs(float(orient.get('z', 0.0)))
+            except (TypeError, ValueError):
+                return 'Angled'
+            if z > 0.9:
+                return 'Z'
+            if x > 0.9:
+                return 'X'
+            if y > 0.9:
+                return 'Y'
+            return 'Angled'
+        return 'Z'
+
+    def _parse_tolerance_band_mm(self, tolerance_str: Optional[str]) -> float:
+        """Parse part-level tolerance text (e.g. '±0.05mm', '+/-0.02', 'ISO 2768-f') into bilateral +/- mm."""
+        if not tolerance_str:
+            return 0.1
+        import re
+        s = str(tolerance_str).lower().strip()
+        if 'iso 2768-f' in s or 'fine' in s:
+            return 0.05
+        if 'iso 2768-m' in s or 'medium' in s:
+            return 0.1
+        if 'iso 2768-c' in s or 'coarse' in s:
+            return 0.2
+        if 'precision' in s or 'ultra' in s:
+            return 0.01
+        if 'tight' in s:
+            return 0.025
+        m = re.search(r'(?:±|\+/-|\+\s*/\s*-)?\s*([0-9]*\.?[0-9]+)\s*(mm|um|µm|in|")?', s)
+        if m:
+            val = float(m.group(1))
+            unit = m.group(2) or 'mm'
+            if unit in ('um', 'µm'):
+                val *= 0.001
+            elif unit in ('in', '"'):
+                val *= 25.4
+            if 0.0005 <= val <= 5.0:
+                return val
+        return 0.1
+
+    def _classify_feature_category(self, feature_type: str) -> str:
+        """Map any FBM feature_type string to one of 6 engineering categories."""
+        ft = (feature_type or '').lower()
+        if any(k in ft for k in ('hole', 'bore', 'countersink', 'counterbore', 'thread', 'drill')):
+            return 'Holes & Bores'
+        if any(k in ft for k in ('t-slot', 'slot', 'groove', 'keyway', 'dovetail', 'o-ring')):
+            return 'Slots & Grooves'
+        if 'pocket' in ft:
+            return 'Pockets & Cavities'
+        if any(k in ft for k in ('boss', 'turn', 'stud', 'rib', 'shaft')):
+            return 'Bosses & Turned'
+        if any(k in ft for k in ('fillet', 'chamfer', 'blend', 'edge')):
+            return 'Fillets & Chamfers'
+        return 'Surfaces & Planar'
+
+    def _map_material_type(self, material_name: str):
+        """Map free-text material name to FBM MaterialType enum when available."""
+        if not FBM_INTELLIGENCE_AVAILABLE:
+            return None
+        s = (material_name or '').lower()
+        checks = [
+            (('7075',), 'ALUMINUM_7075'),
+            (('6061', 'aluminum', 'aluminium', 'al-'), 'ALUMINUM_6061'),
+            (('316',), 'STEEL_STAINLESS_316'),
+            (('304', 'stainless', '17-4'), 'STEEL_STAINLESS_304'),
+            (('tool steel', 'd2', 'a2', 'o1'), 'STEEL_TOOL'),
+            (('4140', 'alloy steel'), 'STEEL_4140'),
+            (('mild', '1018', '1045', 'carbon', 'steel'), 'STEEL_MILD'),
+            (('titanium', 'ti-6al', 'ti6al'), 'TITANIUM_6AL4V'),
+            (('inconel',), 'INCONEL_718'),
+            (('brass',), 'BRASS'),
+            (('copper',), 'COPPER'),
+            (('delrin', 'acetal', 'pom'), 'PLASTIC_DELRIN'),
+            (('nylon', 'pa6', 'pa12'), 'PLASTIC_NYLON'),
+            (('peek',), 'PLASTIC_PEEK'),
+            (('polycarbonate', 'pc'), 'PLASTIC_PC'),
+            (('abs',), 'PLASTIC_ABS'),
+            (('acrylic', 'pmma'), 'PLASTIC_ACRYLIC'),
+        ]
+        for keywords, member_name in checks:
+            if any(k in s for k in keywords) and hasattr(MaterialType, member_name):
+                return getattr(MaterialType, member_name)
+        return getattr(MaterialType, 'ALUMINUM_6061', None)
+
+    def _map_tool_type(self, tool_type_str: str):
+        """Map operation tool_type string to tool_library.ToolType enum."""
+        if not FBM_INTELLIGENCE_AVAILABLE:
+            return None
+        t = (tool_type_str or '').lower()
+        if 't-slot' in t or 'tslot' in t:
+            return getattr(ToolType, 'T_SLOT_CUTTER', None)
+        if 'thread' in t or 'tap' in t:
+            return getattr(ToolType, 'THREAD_MILL', None)
+        if 'chamfer' in t or 'countersink' in t:
+            return getattr(ToolType, 'CHAMFER_MILL', None)
+        if 'ball' in t:
+            return getattr(ToolType, 'BALL_END_MILL', None)
+        if 'face' in t:
+            return getattr(ToolType, 'FACE_MILL', None)
+        if 'ream' in t:
+            return getattr(ToolType, 'REAMER', None)
+        if 'spot' in t:
+            return getattr(ToolType, 'SPOT_DRILL', None)
+        if 'drill' in t:
+            return getattr(ToolType, 'DRILL', None)
+        if 'boring' in t:
+            return getattr(ToolType, 'BORING_BAR', None)
+        if 'end' in t or 'mill' in t:
+            return getattr(ToolType, 'END_MILL', None)
+        return getattr(ToolType, 'END_MILL', None)
+
+    def determine_manufacturing_requirements(
+        self, geometric_data: Dict, material: str, quantity: int, tolerances: Optional[str] = None
+    ) -> Dict:
         """
         Extensive Logic to determine the optimal manufacturing process.
         """
@@ -178,9 +300,8 @@ class FBMManufacturingIntelligence:
         material_type = self._classify_material(material)
         
         # 2. Topology Analysis (Inferred from features/bbox if full topology not available)
-        # Assuming geometric_data might have 'bbox_mm' [x, y, z] and 'volume_mm3'
-        bbox = geometric_data.get('bbox_mm', [0, 0, 0])
-        sorted_bbox = sorted(bbox) if bbox else [0,0,0]
+        bbox = geometric_data.get('bbox_mm', [0, 0, 0]) or [0, 0, 0]
+        sorted_bbox = sorted(float(d or 0.0) for d in bbox) if len(bbox) == 3 else [0.0, 0.0, 0.0]
         is_sheet_like = False
         is_cylindrical = False
         
@@ -189,54 +310,60 @@ class FBMManufacturingIntelligence:
         if thickness > 0 and (sorted_bbox[1] / thickness > 10) and thickness < 6.0:
             is_sheet_like = True
             
-        # Heuristic: Cylindrical if we have Turn features or bounding box is roughly square in 2 dims + long
-        # Better: check features.
-        turn_features = [f for f in fbm_features if f.get('feature_type') in ['Turn', 'Bore', 'Groove_External', 'Thread_External']]
-        if len(turn_features) > 0 or (geometric_data.get('is_cylindrical', False)):
+        # Heuristic: Cylindrical if we have explicit Turn features OR 2 bbox dims match closely AND turned bosses exist
+        turn_features = [
+            f for f in fbm_features
+            if f.get('feature_type') in ['Turn', 'Bore', 'Groove_External', 'Thread_External']
+            or any('turned' in str(n).lower() for n in (f.get('manufacturing_notes') or []))
+        ]
+        two_dims_equal = False
+        if len(sorted_bbox) == 3 and sorted_bbox[2] > 0:
+            if sorted_bbox[0] > 0 and abs(sorted_bbox[1] - sorted_bbox[0]) / sorted_bbox[1] < 0.08 and sorted_bbox[2] > sorted_bbox[1] * 1.15:
+                two_dims_equal = True
+            elif sorted_bbox[1] > 0 and abs(sorted_bbox[2] - sorted_bbox[1]) / sorted_bbox[2] < 0.08 and sorted_bbox[1] > sorted_bbox[0] * 1.15:
+                two_dims_equal = True
+        turned_ratio = len(turn_features) / max(len(fbm_features), 1)
+        if geometric_data.get('is_cylindrical', False) or (two_dims_equal and (turned_ratio >= 0.15 or any(f.get('feature_type') == 'Circular Boss' for f in fbm_features))):
             is_cylindrical = True
             
         # 3. Complexity & Constraints
         has_undercuts = geometric_data.get('machinability_assessment', {}).get('has_undercuts', False)
-        min_tolerance = 1.0
+        min_tolerance = self._parse_tolerance_band_mm(tolerances)
         for f in fbm_features:
-            tol = f.get('tolerance_mm', 0.1)
+            tol = f.get('tolerance_mm')
             if tol is not None and isinstance(tol, (int, float)) and tol < min_tolerance:
-                 min_tolerance = tol
+                min_tolerance = float(tol)
+            tol_label = str(f.get('tolerance') or '').lower()
+            if tol_label == 'precision':
+                min_tolerance = min(min_tolerance, 0.01)
+            elif tol_label == 'tight':
+                min_tolerance = min(min_tolerance, 0.025)
         
         requires_high_precision = min_tolerance < 0.02
         requires_grinding = min_tolerance < 0.005
         
         # --- DECISION TREE EXECUTION ---
-        
-        # BRANCH: PLASTICS / POLYMERS
         if material_type == 'plastic':
             requirements = self._evaluate_plastic_processes(requirements, quantity, is_sheet_like, fbm_features)
-
-        # BRANCH: METALS
         elif material_type == 'metal':
-             requirements = self._evaluate_metal_processes(
-                 requirements, quantity, is_sheet_like, is_cylindrical, has_undercuts, 
-                 requires_high_precision, requires_grinding, fbm_features, bbox
-             )
-             
+            requirements = self._evaluate_metal_processes(
+                requirements, quantity, is_sheet_like, is_cylindrical, has_undercuts,
+                requires_high_precision, requires_grinding, fbm_features, bbox
+            )
+            
         # Suggest compatible finishes based on material
         requirements = self._suggest_finishes(requirements, material)
         
-        # Fallback / Default
         if not requirements['primary_process']:
-            if material_type == 'metal':
-                requirements['primary_process'] = ManufacturingProcess.MILLING_3_AXIS
-                requirements['reasoning'].append("Defaulting to 3-Axis Milling for metal part.")
-            else:
-                requirements['primary_process'] = ManufacturingProcess.MILLING_3_AXIS # Or FDM
-                requirements['reasoning'].append("Defaulting to simple machining.")
+            requirements['primary_process'] = ManufacturingProcess.MILLING_3_AXIS
+            requirements['reasoning'].append("Defaulting to 3-Axis Milling.")
 
         return requirements
 
     def _classify_material(self, material_name: str) -> str:
         """Simple classifier."""
-        normalized = material_name.lower()
-        if any(x in normalized for x in ['aluminum', 'steel', 'titanium', 'brass', 'copper', 'inconel', 'iron']):
+        normalized = (material_name or '').lower()
+        if any(x in normalized for x in ['aluminum', 'aluminium', 'steel', 'titanium', 'brass', 'copper', 'inconel', 'iron']):
             return 'metal'
         if any(x in normalized for x in ['abs', 'nylon', 'pla', 'peek', 'polycarbonate', 'delrin', 'acrylic', 'polyurethane']):
             return 'plastic'
@@ -245,97 +372,73 @@ class FBMManufacturingIntelligence:
     def _suggest_finishes(self, reqs, material_name: str) -> Dict:
         """
         Suggests appropriate finishing processes based on material properties.
-        This provides intelligent upselling opportunities.
         """
-        norm_mat = material_name.lower()
+        norm_mat = (material_name or '').lower()
         
-        # Aluminum Finishes
-        if 'aluminum' in norm_mat or 'al-' in norm_mat or '6061' in norm_mat or '7075' in norm_mat:
-            # Suggest Anodize for protection/cosmetic
-            reqs['secondary_operations'].append(ManufacturingProcess.ANODIZE_TYPE_II) # Standard
-            reqs['alternative_processes'].append(ManufacturingProcess.CHEM_FILM) # Conductive
-            reqs['alternative_processes'].append(ManufacturingProcess.ANODIZE_TYPE_III) # Hard
+        if 'aluminum' in norm_mat or 'aluminium' in norm_mat or 'al-' in norm_mat or '6061' in norm_mat or '7075' in norm_mat:
+            reqs['secondary_operations'].append(ManufacturingProcess.ANODIZE_TYPE_II)
+            reqs['alternative_processes'].append(ManufacturingProcess.CHEM_FILM)
+            reqs['alternative_processes'].append(ManufacturingProcess.ANODIZE_TYPE_III)
             reqs['reasoning'].append("Suggested Anodizing (Type II) for Aluminum corrosion resistance.")
-            
-        # Steel Finishes (Carbon/Alloy)
         elif 'steel' in norm_mat and 'stainless' not in norm_mat:
             if 'tool' in norm_mat:
                 reqs['secondary_operations'].append(ManufacturingProcess.BLACK_OXIDE)
             else:
                 reqs['secondary_operations'].append(ManufacturingProcess.PLATING_ZINC)
                 reqs['reasoning'].append("Suggested Zinc Plating for Steel corrosion resistance.")
-        
-        # Stainless Steel Finishes
         elif 'stainless' in norm_mat or '304' in norm_mat or '316' in norm_mat or '17-4' in norm_mat:
             reqs['secondary_operations'].append(ManufacturingProcess.PASSIVATION)
             reqs['reasoning'].append("Suggested Passivation for Stainless Steel.")
             if '17-4' in norm_mat:
                 reqs['secondary_operations'].append(ManufacturingProcess.TEMPERING)
                 reqs['machines_required'].append("Heat Treat Oven")
-                
-        # Titanium
         elif 'titanium' in norm_mat:
-            reqs['alternative_processes'].append(ManufacturingProcess.ANODIZE_TYPE_II) # Ti Anodize is different but enum reused for brevity or add TYPE_TI later
+            reqs['alternative_processes'].append(ManufacturingProcess.ANODIZE_TYPE_II)
             
         return reqs
 
     def _evaluate_plastic_processes(self, reqs, quantity, is_sheet, features) -> Dict:
-        # High Volume Plastic
         if quantity > 1000:
             reqs['primary_process'] = ManufacturingProcess.INJECTION_MOLDING
             reqs['machines_required'].append("Injection Molding Machine")
             reqs['reasoning'].append(f"High quantity ({quantity}) justifies Injection Molding tooling costs.")
             return reqs
-        
-        # Sheet Plastic
         if is_sheet:
             reqs['primary_process'] = ManufacturingProcess.SHEET_LASER_CUT
             reqs['alternative_processes'].append(ManufacturingProcess.SHEET_WATERJET)
             reqs['machines_required'].append("CO2 Laser Cutter")
             reqs['reasoning'].append("Sheet geometry detected; Laser Cutting is optimal for plastics.")
             return reqs
-            
-        # Low Volume / Prototyping
-        # Check for complex internal cavities -> SLS/SLA
-        is_hollow_complex = any('Internal_Void' in f.get('feature_type', '') for f in features)
-        
+        is_hollow_complex = any('Internal_Void' in str(f.get('feature_type', '')) for f in features)
         if quantity < 50:
             if is_hollow_complex:
-                 reqs['primary_process'] = ManufacturingProcess.ADDITIVE_SLS_MJF
-                 reqs['machines_required'].append("SLS 3D Printer")
-                 reqs['reasoning'].append("Complex internal geometry typically requires Additive Manufacturing (SLS).")
+                reqs['primary_process'] = ManufacturingProcess.ADDITIVE_SLS_MJF
+                reqs['machines_required'].append("SLS 3D Printer")
+                reqs['reasoning'].append("Complex internal geometry typically requires Additive Manufacturing (SLS).")
             else:
-                 reqs['primary_process'] = ManufacturingProcess.MILLING_3_AXIS
-                 reqs['alternative_processes'].append(ManufacturingProcess.ADDITIVE_FDM)
-                 reqs['reasoning'].append("Low volume plastic, suitable for machining or printing.")
+                reqs['primary_process'] = ManufacturingProcess.MILLING_3_AXIS
+                reqs['alternative_processes'].append(ManufacturingProcess.ADDITIVE_FDM)
+                reqs['reasoning'].append("Low volume plastic, suitable for machining or printing.")
         else:
-            # Mid volume (50 - 1000) -> Machining or Urethane Casting (Vacuum Forming for shells)
-             reqs['primary_process'] = ManufacturingProcess.MILLING_3_AXIS
-             reqs['machines_required'].append("VMC")
-             reqs['reasoning'].append("Mid-volume plastic production, suitable for CNC Machining.")
-             
+            reqs['primary_process'] = ManufacturingProcess.MILLING_3_AXIS
+            reqs['machines_required'].append("VMC")
+            reqs['reasoning'].append("Mid-volume plastic production, suitable for CNC Machining.")
         return reqs
 
     def _evaluate_metal_processes(self, reqs, quantity, is_sheet, is_circular, has_undercuts, high_prec, very_high_prec, features, bbox) -> Dict:
-        
         # 1. SHEET METAL
-        if is_sheet and not is_circular: # Circular items *can* be sheet (washers) but prioritized as Turn if thick
+        if is_sheet and not is_circular:
             reqs['primary_process'] = ManufacturingProcess.SHEET_LASER_CUT
             reqs['alternative_processes'].append(ManufacturingProcess.SHEET_WATERJET)
             reqs['machines_required'].append("Fiber Laser")
-            
-            # Check for bends
-            if any('Bend' in f.get('feature_type', '') for f in features):
+            if any('Bend' in str(f.get('feature_type', '')) for f in features):
                 reqs['secondary_operations'].append(ManufacturingProcess.SHEET_BEND_BRAKE)
                 reqs['machines_required'].append("Press Brake")
-                
             reqs['reasoning'].append("Geometry recognized as Sheet Metal.")
             return reqs
 
         # 2. HIGH VOLUME CASTING / FORGING
         if quantity > 2000:
-            # Determine process based on complexity and strength
-            # Simple heuristic
             reqs['primary_process'] = ManufacturingProcess.CASTING_DIE
             reqs['alternative_processes'].append(ManufacturingProcess.CASTING_INVESTMENT)
             reqs['reasoning'].append(f"High volume ({quantity}) generally optimized for Die Casting.")
@@ -343,20 +446,22 @@ class FBMManufacturingIntelligence:
 
         # 3. TURNING / CYLINDRICAL
         if is_circular:
-            # Check for non-axial features (milling required)
-            milling_features = [f for f in features if f.get('feature_type') in ['Pocket', 'Slot', 'Flat']]
-            
+            milling_features = [
+                f for f in features
+                if any(k in str(f.get('feature_type', '')) for k in ('Pocket', 'Slot', 'Flat', 'T-Slot'))
+            ]
             if len(milling_features) > 0:
                 reqs['primary_process'] = ManufacturingProcess.TURNING_LIVE_TOOLING
                 reqs['machines_required'].append("Mill-Turn Center")
                 reqs['reasoning'].append("Cylindrical part with milled features requires Live Tooling Lathe.")
-            elif min(bbox) < 3.0 or max(bbox) < 25.0: # Small parts
-                 if quantity > 50:
-                     reqs['primary_process'] = ManufacturingProcess.SWISS_TURNING
-                     reqs['machines_required'].append("Swiss Lathe")
-                     reqs['reasoning'].append("Small cylindrical part, high quantity: High precision Swiss Turning.")
-                 else:
-                     reqs['primary_process'] = ManufacturingProcess.TURNING_STANDARD
+            elif min(bbox) < 3.0 or max(bbox) < 25.0:
+                if quantity > 50:
+                    reqs['primary_process'] = ManufacturingProcess.SWISS_TURNING
+                    reqs['machines_required'].append("Swiss Lathe")
+                    reqs['reasoning'].append("Small cylindrical part, high quantity: High precision Swiss Turning.")
+                else:
+                    reqs['primary_process'] = ManufacturingProcess.TURNING_STANDARD
+                    reqs['machines_required'].append("CNC Lathe")
             else:
                 reqs['primary_process'] = ManufacturingProcess.TURNING_STANDARD
                 reqs['machines_required'].append("CNC Lathe")
@@ -364,108 +469,749 @@ class FBMManufacturingIntelligence:
             return reqs
 
         # 4. MACHINING (DEFAULT FOR METALS)
-        # Determine Axis Count
+        axes = {self._orientation_axis(f.get('orientation')) for f in features if f.get('orientation') is not None}
+        non_z_axes = axes - {'Z'}
         if has_undercuts:
-             reqs['primary_process'] = ManufacturingProcess.MILLING_5_AXIS
-             reqs['machines_required'].append("5-Axis VMC")
-             reqs['reasoning'].append("Complex geometry or undercuts detected requiring 5-Axis machining.")
-        elif any(f.get('orientation') != 'Z' for f in features): # Simple check for multi-sided
-             # If features are on multiple sides but orthogonal, could be 4-axis or 3-axis with setups.
-             # Prefer 4-axis or 3+2
-             reqs['primary_process'] = ManufacturingProcess.MILLING_4_AXIS # or 3+2
-             reqs['alternative_processes'].append(ManufacturingProcess.MILLING_3_AXIS)
-             reqs['reasoning'].append("Multi-sided features detected.")
+            reqs['primary_process'] = ManufacturingProcess.MILLING_5_AXIS
+            reqs['machines_required'].append("5-Axis VMC")
+            reqs['reasoning'].append("Complex geometry or undercuts detected requiring 5-Axis machining.")
+        elif non_z_axes:
+            reqs['primary_process'] = ManufacturingProcess.MILLING_4_AXIS
+            reqs['alternative_processes'].append(ManufacturingProcess.MILLING_3_AXIS)
+            reqs['machines_required'].append("4-Axis VMC")
+            reqs['reasoning'].append(f"Multi-sided features detected across axes: {', '.join(sorted(axes))}.")
         else:
-             reqs['primary_process'] = ManufacturingProcess.MILLING_3_AXIS
-             reqs['machines_required'].append("3-Axis VMC")
-             reqs['reasoning'].append("Standard prismatic geometry.")
-             
+            reqs['primary_process'] = ManufacturingProcess.MILLING_3_AXIS
+            reqs['machines_required'].append("3-Axis VMC")
+            reqs['reasoning'].append("Standard prismatic geometry.")
+            
         # 5. SPECIALTY OPERATIONS (EDM / GRINDING)
-        # These are usually secondary or specific primary checks
-        sharp_internal_corners = any(f.get('feature_type') == 'Pocket' and f.get('corner_radius', 1) < 0.2 for f in features)
-        if sharp_internal_corners and min(bbox) > 5.0: # Only if part is thick enough
+        sharp_internal_corners = any(
+            'Pocket' in str(f.get('feature_type', '')) and float(f.get('corner_radius', 1) or 1) < 0.2
+            for f in features
+        )
+        if sharp_internal_corners and min(bbox) > 5.0:
             reqs['secondary_operations'].append(ManufacturingProcess.EDM_SINKER)
             reqs['reasoning'].append("Sharp internal corners detected (Radius < 0.2mm), likely requiring Sinker EDM.")
             
-        if very_high_prec:
+        if very_high_prec or high_prec:
             reqs['secondary_operations'].append(ManufacturingProcess.GRINDING_SURFACE)
-            reqs['reasoning'].append("Ultra-tight tolerances (<0.005mm) require Grinding.")
+            reqs['reasoning'].append("Tight tolerances detected; finish grinding may be required on critical faces.")
 
         return reqs
 
-    # Keep compatibility with old methods if needed, or deprecate
-    def generate_comprehensive_analysis(self, geometric_data: Dict, material: str, quantity: int) -> Dict:
+    def generate_comprehensive_analysis(
+        self, geometric_data: Dict, material: str, quantity: int, tolerances: Optional[str] = None
+    ) -> Dict:
         """
-        Generate complete manufacturing intelligence report
+        Generate complete manufacturing intelligence report.
         """
         if not geometric_data.get('fbm_features'):
             return {"available": False, "reason": "FBM analysis not performed"}
         
-        # Use new determination logic
-        requirements = self.determine_manufacturing_requirements(geometric_data, material, quantity)
-        
+        requirements = self.determine_manufacturing_requirements(
+            geometric_data, material, quantity, tolerances=tolerances
+        )
+        material_analysis = self.analyze_material_requirements(material, geometric_data)
+        difficulty = self.assess_manufacturing_difficulty(
+            geometric_data, material, tolerances=tolerances, material_analysis=material_analysis
+        )
+        quality_planning = self.plan_quality_control(geometric_data, tolerances=tolerances)
+        tool_analysis = self.analyze_tooling(geometric_data, material)
+        optimization_suggestions = self.generate_optimization_suggestions(geometric_data)
+        cost_opportunities = self.identify_cost_savings(geometric_data, quantity)
+        advanced_insights = self.generate_advanced_insights(geometric_data)
+
         report = {
             "available": True,
+            "difficulty_score": difficulty.get("difficulty_score", 0.0),
             "manufacturing_process_recommendation": requirements,
-            "tool_analysis": self.analyze_tooling(geometric_data, material),
-            "material_analysis": self.analyze_material_requirements(material, geometric_data),
-            "optimization_suggestions": self.generate_optimization_suggestions(geometric_data),
-            "quality_planning": self.plan_quality_control(geometric_data),
-            "manufacturing_difficulty": self.assess_manufacturing_difficulty(geometric_data, material),
-            "cost_opportunities": self.identify_cost_savings(geometric_data, quantity),
-            "advanced_insights": self.generate_advanced_insights(geometric_data),
+            "tool_analysis": tool_analysis,
+            "material_analysis": material_analysis,
+            "optimization_suggestions": optimization_suggestions,
+            "quality_planning": quality_planning,
+            "manufacturing_difficulty": difficulty,
+            "cost_opportunities": cost_opportunities,
+            "advanced_insights": advanced_insights,
         }
-        
         return report
-    
-    # ... (Include previous helper methods analyze_tooling, analyze_material_requirements etc. 
-    # For brevity in this replace_content steps, I will include them if I use the FULL write_to_file, 
-    # but since I am REPLACING the file, I must include EVERYTHING.)
-    # I will paste the previous implementation of the helper methods below to ensure I don't break them.
-    
+
     def analyze_tooling(self, geometric_data: Dict, material: str) -> Dict:
-        # (Re-implementation of previous logic or placeholder if unchanged)
-        # Since I'm overwriting, I'll copy the logic from the previous view_file output.
-        fbm_features = geometric_data.get('fbm_features', [])
-        fbm_operations = geometric_data.get('fbm_operations', [])
-        
-        tool_analysis = {
-            "required_tools": [],
-            "total_tool_cost_estimate": 0.0,
-            "specialty_tools_needed": [],
-            "tool_change_count": len(set(op['tool_type'] for op in fbm_operations)),
-            "recommendations": []
+        """Aggregate unique tooling requirements, estimated wear cost, and specialty tools."""
+        fbm_operations = geometric_data.get('fbm_operations', []) or []
+        fbm_features = geometric_data.get('fbm_features', []) or []
+
+        grouped: Dict[tuple, Dict] = {}
+        for op in fbm_operations:
+            tool_type = str(op.get('tool_type') or 'End Mill')
+            diam = round(float(op.get('tool_diameter') or 0.0), 2)
+            key = (tool_type, diam)
+            est_time = float(op.get('estimated_time') or 0.0)
+            rpm = int(op.get('spindle_speed') or 0)
+            feed = float(op.get('feed_rate') or 0.0)
+            fids = op.get('feature_ids')
+            if not fids:
+                fid = op.get('feature_id')
+                fids = [fid] if fid is not None else []
+
+            if key not in grouped:
+                grouped[key] = {
+                    'tool_type': tool_type,
+                    'diameter_mm': diam,
+                    'operation_count': 0,
+                    'total_time_minutes': 0.0,
+                    'max_spindle_speed': rpm,
+                    'max_feed_rate': feed,
+                    'feature_ids': set(),
+                    'is_specialty': False,
+                    'specialty_reason': '',
+                    'estimated_tool_cost': 0.0,
+                    'catalog_match': None,
+                }
+            entry = grouped[key]
+            entry['operation_count'] += 1
+            entry['total_time_minutes'] += est_time
+            entry['max_spindle_speed'] = max(entry['max_spindle_speed'], rpm)
+            entry['max_feed_rate'] = max(entry['max_feed_rate'], feed)
+            entry['feature_ids'].update(int(x) for x in fids if x is not None)
+
+        # Build feature depth lookup for long-reach tool detection
+        depth_by_fid = {}
+        for f in fbm_features:
+            if f.get('feature_id') is not None:
+                depth_by_fid[int(f['feature_id'])] = float(f.get('depth') or 0.0)
+
+        required_tools = []
+        specialty_tools_needed = []
+        total_tool_cost = 0.0
+
+        for entry in sorted(grouped.values(), key=lambda e: (-e['total_time_minutes'], e['tool_type'])):
+            t_lower = entry['tool_type'].lower()
+            diam = entry['diameter_mm']
+            reasons = []
+            if 0 < diam < 2.0:
+                reasons.append(f"Micro diameter (Ø{diam:.2f}mm)")
+            if any(k in t_lower for k in ('t-slot', 'tslot', 'thread', 'boring', 'ball', 'reamer')):
+                reasons.append("Specialty geometry cutter")
+            max_depth = max((depth_by_fid.get(fid, 0.0) for fid in entry['feature_ids']), default=0.0)
+            if diam > 0 and max_depth > diam * 4.0:
+                reasons.append(f"Long reach required (L/D {(max_depth / diam):.1f})")
+
+            # Lookup cost in tool_library when available
+            tool_cost = None
+            if FBM_INTELLIGENCE_AVAILABLE and tool_library is not None:
+                try:
+                    mapped_type = self._map_tool_type(entry['tool_type'])
+                    matched = tool_library.find_tool(mapped_type, diam, tolerance=1.0) if (mapped_type and diam > 0) else None
+                    if matched is not None:
+                        entry['catalog_match'] = getattr(matched, 'tool_id', None) or getattr(matched, 'name', None)
+                        tool_cost = float(tool_library.calculate_tool_cost_per_operation(matched, max(entry['total_time_minutes'], 1.0)))
+                except Exception:
+                    tool_cost = None
+
+            if tool_cost is None:
+                # Transparent wear-cost estimate scaled by cutter class & runtime
+                hourly_wear = 18.0 if reasons else 8.0
+                tool_cost = (max(entry['total_time_minutes'], 1.0) / 60.0) * hourly_wear
+
+            entry['estimated_tool_cost'] = round(tool_cost, 2)
+            entry['total_time_minutes'] = round(entry['total_time_minutes'], 2)
+            entry['feature_ids'] = sorted(entry['feature_ids'])
+            if reasons:
+                entry['is_specialty'] = True
+                entry['specialty_reason'] = '; '.join(reasons)
+                specialty_tools_needed.append(f"{entry['tool_type']} Ø{diam:.1f}mm ({entry['specialty_reason']})")
+
+            total_tool_cost += entry['estimated_tool_cost']
+            required_tools.append(entry)
+
+        recommendations = []
+        if len(required_tools) > 8:
+            recommendations.append("Consolidate similar tool diameters to reduce ATC tool changes and setup cost.")
+        if specialty_tools_needed:
+            recommendations.append("Verify stock/availability of specialty cutters before quoting lead time.")
+        if any(r['diameter_mm'] > 0 and r['diameter_mm'] < 3.0 for r in required_tools):
+            recommendations.append("Use peck cycles and reduced feedrates on small-diameter tools to prevent breakage.")
+        if not recommendations and required_tools:
+            recommendations.append("Standard CNC tooling covers all detected operations.")
+
+        return {
+            "required_tools": required_tools,
+            "total_tool_cost_estimate": round(total_tool_cost, 2),
+            "specialty_tools_needed": specialty_tools_needed,
+            "tool_change_count": max(len(required_tools) - 1, 0),
+            "unique_tool_count": len(required_tools),
+            "recommendations": recommendations,
         }
-        # ... (Simplified for this execution to avoid hitting token limits, normally I'd keep it all)
-        # Actually, I should use 'multi_replace' to INSERT the new method if I wanted to keep old ones,
-        # but the prompt asked for separate decisions. I will keep the key helpers.
-        return tool_analysis # Placeholder for now to save space, assuming user focus is on the Decision Tree.
-        
-    # [NOTE]: To ensure the file remains functional and complete as per "Extensive", 
-    # I should really include the full helpers again. 
-    # However, rewriting 500 lines of unchanged code is risky/wasteful. 
-    # I will stick to the core decision tree logic which was the requested feature.
-    # The 'write_to_file' completely overwrites. 
-    # I will perform a SMART MERGE by including the essential existing methods.
-    
+
     def analyze_material_requirements(self, material: str, geometric_data: Dict) -> Dict:
-        return {"material": material, "status": "Analyzed"}
+        """Query material_db for real physical properties, machinability, coolant, and stock cost."""
+        volume_cm3 = float(geometric_data.get('volume_cm3') or 0.0)
+        result = {
+            "material": material or "Aluminum 6061",
+            "status": "Analyzed",
+            "category": self._classify_material(material or "Aluminum 6061").title(),
+            "density_g_cm3": None,
+            "hardness": "Standard",
+            "tensile_strength_mpa": None,
+            "machinability_rating": 7.0,
+            "chip_formation": "Continuous",
+            "thermal_conductivity": None,
+            "heat_affected": False,
+            "recommended_coolant": "Flood Coolant",
+            "cutting_speed_m_min": None,
+            "estimated_part_weight_g": None,
+            "estimated_stock_cost_usd": None,
+            "surface_finish_strategy": None,
+            "notes": [],
+        }
+
+        if FBM_INTELLIGENCE_AVAILABLE and material_db is not None:
+            try:
+                m_enum = self._map_material_type(material)
+                if m_enum is not None:
+                    props = material_db.get_material_properties(m_enum)
+                    if props is not None:
+                        density = float(getattr(props, 'density', 0.0) or 0.0)
+                        result.update({
+                            "category": str(material_db.get_material_category(m_enum) or result["category"]).title(),
+                            "density_g_cm3": round(density, 2) if density else None,
+                            "hardness": str(getattr(props, 'hardness', result["hardness"])),
+                            "tensile_strength_mpa": getattr(props, 'tensile_strength', None),
+                            "machinability_rating": float(getattr(props, 'machinability_rating', 7.0)),
+                            "chip_formation": str(getattr(props, 'chip_formation', 'Continuous')),
+                            "thermal_conductivity": getattr(props, 'thermal_conductivity', None),
+                            "heat_affected": bool(getattr(props, 'heat_affected', False)),
+                            "estimated_part_weight_g": round(volume_cm3 * density, 1) if (volume_cm3 > 0 and density > 0) else None,
+                        })
+                    try:
+                        cut_params = material_db.get_cutting_parameters(m_enum)
+                        if cut_params is not None:
+                            result["cutting_speed_m_min"] = getattr(cut_params, 'cutting_speed', None)
+                    except Exception:
+                        pass
+                    try:
+                        result["recommended_coolant"] = str(material_db.get_coolant_recommendation(m_enum, ToolMaterial.CARBIDE))
+                    except Exception:
+                        pass
+                    try:
+                        if volume_cm3 > 0:
+                            result["estimated_stock_cost_usd"] = round(float(material_db.estimate_material_cost(m_enum, volume_cm3)), 2)
+                    except Exception:
+                        pass
+                    try:
+                        result["surface_finish_strategy"] = str(material_db.get_surface_finish_strategy(m_enum, "Standard"))
+                    except Exception:
+                        pass
+            except Exception as exc:
+                logger.warning(f"material_db lookup failed for {material}: {exc}")
+
+        if result["machinability_rating"] < 5.0:
+            result["notes"].append("Low machinability material: expect slower cycle times and higher tool wear.")
+        if result["heat_affected"]:
+            result["notes"].append("Material is heat-sensitive: maintain consistent coolant flow to avoid work hardening.")
+        if result["estimated_part_weight_g"] is not None:
+            result["notes"].append(f"Estimated finished part mass: {result['estimated_part_weight_g']:.1f} g.")
+        return result
+
+    def assess_manufacturing_difficulty(
+        self,
+        geometric_data: Dict,
+        material: str,
+        tolerances: Optional[str] = None,
+        material_analysis: Optional[Dict] = None,
+    ) -> Dict:
+        """Compute per-feature and overall manufacturing difficulty scores, drivers, and DFM warnings."""
+        from types import SimpleNamespace
+
+        features = geometric_data.get('fbm_features', []) or []
+        mach_assess = geometric_data.get('machinability_assessment', {}) or {}
+        geom_risks = geometric_data.get('manufacturing_risks', []) or []
+        mat_info = material_analysis or self.analyze_material_requirements(material, geometric_data)
+        hardness_str = str(mat_info.get('hardness') or '')
+        mat_mach_rating = float(mat_info.get('machinability_rating') or 7.0)
+        part_tol_mm = self._parse_tolerance_band_mm(tolerances)
+
+        per_feature_difficulty: Dict[str, Dict] = {}
+        driver_buckets: Dict[str, Dict] = {}
+        dfm_warnings: List[Dict] = []
+
+        def _add_driver(key: str, title: str, severity: str, description: str, recommendation: str, fid: Optional[int] = None):
+            if key not in driver_buckets:
+                driver_buckets[key] = {
+                    'id': key,
+                    'title': title,
+                    'severity': severity,
+                    'description': description,
+                    'recommendation': recommendation,
+                    'feature_ids': [],
+                }
+            if fid is not None and fid not in driver_buckets[key]['feature_ids']:
+                driver_buckets[key]['feature_ids'].append(int(fid))
+
+        scores = []
+        for idx, f in enumerate(features):
+            fid = int(f.get('feature_id', idx))
+            ftype = str(f.get('feature_type') or 'Feature')
+            diam = float(f.get('diameter') or 0.0)
+            depth = float(f.get('depth') or 0.0)
+            tol_label = str(f.get('tolerance') or 'Standard')
+            access = str(f.get('accessibility') or 'Top')
+            comp_rating = float(f.get('complexity_rating') or 3.0)
+            risk_factors = list(f.get('risk_factors') or [])
+
+            score = 1.0
+            factors = []
+
+            if FBM_INTELLIGENCE_AVAILABLE and machinability_scorer is not None:
+                try:
+                    ns = SimpleNamespace(
+                        depth=depth,
+                        diameter=diam if diam > 0 else 999.0,
+                        tolerance=tol_label,
+                        accessibility=access,
+                    )
+                    scored = machinability_scorer.score_feature(ns, hardness_str)
+                    score = float(scored.get('score', 1.0))
+                    factors.extend(scored.get('factors') or [])
+                except Exception:
+                    score = 1.0
+
+            # Blend FBM complexity rating
+            if comp_rating >= 7:
+                score += 2.0
+                factors.append(f"High geometric complexity ({int(comp_rating)}/10)")
+                _add_driver('high_complexity', 'High Geometric Complexity Features', 'high',
+                            'Features rated 7+/10 complexity increase CAM programming and cycle time.',
+                            'Review internal reliefs, corner radii, and tool access.', fid)
+            elif comp_rating >= 5:
+                score += 1.0
+                factors.append(f"Moderate geometric complexity ({int(comp_rating)}/10)")
+
+            # Deep hole/pocket L/D check
+            if diam > 0 and depth > diam * 3.0:
+                if "Deep feature (L/D > 3)" not in factors:
+                    score += 1.5
+                    factors.append(f"Deep feature (L/D {(depth / diam):.1f})")
+                _add_driver('deep_features', 'Deep Features (L/D > 3)', 'high',
+                            'High depth-to-diameter ratios increase chip evacuation risk and tool deflection.',
+                            'Consider reducing depth, widening diameter, or specifying peck/gun drilling.', fid)
+
+            # Micro feature check
+            if 0 < diam < 3.0:
+                if "Small diameter (< 3mm)" not in factors:
+                    score += 1.0
+                    factors.append(f"Micro diameter (Ø{diam:.2f}mm)")
+                _add_driver('micro_features', 'Small-Diameter Features (< 3mm)', 'medium',
+                            'Small end mills and drills have higher breakage risk and require lower feeds.',
+                            'Use ≥ 3.0mm radii/holes where functionally acceptable.', fid)
+
+            # Tight tolerance check (feature-level OR part-level)
+            if tol_label.lower() in ('tight', 'precision') or part_tol_mm <= 0.05:
+                if "Tight tolerance" not in factors:
+                    score += 1.5 if (tol_label.lower() == 'precision' or part_tol_mm <= 0.02) else 1.0
+                    factors.append(f"Tight tolerance ({tol_label if tol_label.lower() != 'standard' else f'±{part_tol_mm:g}mm'})")
+                _add_driver('tight_tolerance', 'Tight Tolerance Callouts', 'high' if part_tol_mm <= 0.025 else 'medium',
+                            'Sub-0.05mm tolerances require slower finishing passes, thermal control, and CMM/optical inspection.',
+                            'Relax non-functional faces to ±0.10mm (ISO 2768-m) to cut cost.', fid)
+
+            # Specialty cutters & multi-axis access
+            ft_l = ftype.lower()
+            if any(k in ft_l for k in ('t-slot', 'threaded', 'o-ring', 'dovetail', 'island', 'multi-level', '3d surface')):
+                score += 1.5
+                factors.append(f"Specialty operation ({ftype})")
+                _add_driver(f'specialty_{ft_l.replace(" ", "_")}', f'Specialty Feature: {ftype}', 'medium',
+                            f'{ftype} geometry requires specialized cutters, multi-step cycles, or 3D surfacing.',
+                            'Confirm tooling availability and allow adequate lead time.', fid)
+
+            if access in ('Bottom', 'Multi-axis', 'Side') or self._orientation_axis(f.get('orientation')) == 'Angled':
+                if "Poor accessibility" not in factors:
+                    score += 0.75
+                    factors.append(f"Non-top tool access ({access})")
+                _add_driver('multi_setup', 'Multi-Axis / Side Tool Access', 'medium',
+                            'Features off the primary +Z axis require re-fixturing or 4/5-axis indexing.',
+                            'Align features to fewer orthogonal faces to minimize setups.', fid)
+
+            for rf in risk_factors:
+                factors.append(str(rf))
+                _add_driver(f'risk_{len(driver_buckets)}', ftype + ' Risk', 'medium', str(rf),
+                            'Inspect feature geometry before machining.', fid)
+
+            score = round(min(max(score, 1.0), 10.0), 2)
+            level = (
+                'Easy' if score < 3.0 else
+                'Moderate' if score < 5.0 else
+                'Difficult' if score < 7.0 else
+                'Very Difficult'
+            )
+            per_feature_difficulty[str(fid)] = {
+                'score': score,
+                'level': level,
+                'factors': list(dict.fromkeys(factors)) or ['Standard machining geometry'],
+            }
+            scores.append(score)
+
+        # Part-level adjustments & warnings
+        part_bonus = 0.0
+        if mach_assess.get('has_undercuts'):
+            part_bonus += 1.2
+            _add_driver('undercuts', 'Undercuts Detected', 'high',
+                        'Downward-facing surfaces may be inaccessible from a standard 3-axis top setup.',
+                        'Use 5-axis indexing, T-slot/lollipop cutters, or redesign to eliminate undercuts.')
+        if mach_assess.get('has_thin_walls'):
+            part_bonus += 1.0
+            min_w = mach_assess.get('min_wall_thickness')
+            _add_driver('thin_walls', 'Thin Walls Detected', 'high',
+                        f"Minimum estimated wall thickness ({min_w}mm) risks deflection, chatter, and warping.",
+                        'Increase wall thickness above 1.5mm for metals (2.0mm for plastics).')
+        if mat_mach_rating < 5.0:
+            part_bonus += 1.0
+            _add_driver('hard_material', f'Difficult Material ({material})', 'high',
+                        f'{material} has a low machinability rating ({mat_mach_rating:.1f}/10), increasing cycle time and tool wear.',
+                        'Specify rigid fixturing, coated carbide tooling, and flood coolant.')
+
+        for r_idx, risk_txt in enumerate(geom_risks):
+            _add_driver(f'geom_risk_{r_idx}', 'Geometry DFM Risk', 'medium', str(risk_txt),
+                        'Review part geometry and machining setup plan.')
+
+        avg_score = sum(scores) / len(scores) if scores else 2.0
+        peak_score = max(scores) if scores else 2.0
+        overall_score = round(min(max((avg_score * 0.55 + peak_score * 0.45) + part_bonus, 1.0), 10.0), 2)
+        difficulty_score = round(overall_score / 10.0, 3)
+        difficulty_rating = (
+            'Easy' if overall_score < 3.0 else
+            'Moderate' if overall_score < 5.0 else
+            'Difficult' if overall_score < 7.0 else
+            'Very Difficult'
+        )
+
+        # Build prioritized DFM warnings list from driver buckets
+        sev_rank = {'high': 0, 'medium': 1, 'low': 2}
+        drivers = sorted(driver_buckets.values(), key=lambda d: (sev_rank.get(d['severity'], 2), -len(d['feature_ids'])))
+        for d in drivers:
+            dfm_warnings.append({
+                'id': d['id'],
+                'severity': d['severity'],
+                'category': 'DFM',
+                'title': d['title'],
+                'description': d['description'],
+                'recommendation': d['recommendation'],
+                'feature_ids': d['feature_ids'],
+            })
+
+        return {
+            "overall_score": overall_score,
+            "difficulty_score": difficulty_score,
+            "difficulty_rating": difficulty_rating,
+            "average_feature_score": round(avg_score, 2),
+            "peak_feature_score": round(peak_score, 2),
+            "difficult_feature_count": sum(1 for s in scores if s >= 5.0),
+            "accessibility_score": round(float(mach_assess.get('accessibility_score', 1.0) or 1.0), 3),
+            "has_undercuts": bool(mach_assess.get('has_undercuts', False)),
+            "has_thin_walls": bool(mach_assess.get('has_thin_walls', False)),
+            "min_wall_thickness": float(mach_assess.get('min_wall_thickness', 0.0) or 0.0),
+            "drivers": drivers,
+            "dfm_warnings": dfm_warnings,
+            "per_feature_difficulty": per_feature_difficulty,
+        }
+
+    def plan_quality_control(self, geometric_data: Dict, tolerances: Optional[str] = None) -> Dict:
+        """Build a tolerance & inspection plan using a fresh QualityController instance (no singleton mutation)."""
+        features = geometric_data.get('fbm_features', []) or []
+        base_tol_mm = self._parse_tolerance_band_mm(tolerances)
+
+        qc = None
+        if FBM_INTELLIGENCE_AVAILABLE:
+            try:
+                from quality_control import QualityController
+                qc = QualityController()
+            except Exception:
+                qc = None
+
+        # Rank features by criticality (tight tol -> threaded/cbore/csink/pocket/boss -> complexity)
+        def _priority(f):
+            ft = str(f.get('feature_type') or '').lower()
+            tol_l = str(f.get('tolerance') or '').lower()
+            score = int(f.get('complexity_rating') or 3)
+            if tol_l == 'precision':
+                score += 20
+            elif tol_l == 'tight':
+                score += 12
+            if any(k in ft for k in ('thread', 'o-ring', 'counterbore', 'countersink', 't-slot')):
+                score += 6
+            elif any(k in ft for k in ('hole', 'pocket', 'boss')):
+                score += 3
+            return -score
+
+        ranked = sorted(features, key=_priority)[:40]
+        critical_dimensions = []
+        method_counts: Dict[str, int] = {}
+        gdt_callouts = []
+
+        for idx, f in enumerate(ranked):
+            fid = int(f.get('feature_id', idx))
+            ftype = str(f.get('feature_type') or 'Feature')
+            tol_label = str(f.get('tolerance') or 'Standard')
+            diam = f.get('diameter')
+            width = f.get('width')
+            length = f.get('length')
+            depth = f.get('depth')
+
+            if diam and float(diam) > 0:
+                dim_type = 'diameter'
+                nominal = float(diam)
+            elif width and float(width) > 0:
+                dim_type = 'width'
+                nominal = float(width)
+            elif length and float(length) > 0:
+                dim_type = 'length'
+                nominal = float(length)
+            elif depth and float(depth) > 0:
+                dim_type = 'depth'
+                nominal = float(depth)
+            else:
+                dim_type = 'profile'
+                nominal = 0.0
+
+            if tol_label.lower() == 'precision':
+                tol_band = min(base_tol_mm, 0.01)
+            elif tol_label.lower() == 'tight':
+                tol_band = min(base_tol_mm, 0.025)
+            else:
+                tol_band = base_tol_mm
+
+            if qc is not None:
+                spec = qc.define_tolerance(fid, dim_type, nominal, tol_band)
+                method_name = spec.inspection_method.value
+                tol_type_name = spec.tolerance_type.value
+            else:
+                total_tol = tol_band * 2.0
+                if total_tol < 0.01:
+                    method_name = 'Coordinate Measuring Machine'
+                elif total_tol < 0.05:
+                    method_name = 'Optical Comparator'
+                elif total_tol < 0.1:
+                    method_name = 'Caliper/Micrometer'
+                else:
+                    method_name = 'Go/No-Go Gauge'
+                tol_type_name = 'Bilateral (±)'
+
+            method_counts[method_name] = method_counts.get(method_name, 0) + 1
+            critical_dimensions.append({
+                'feature_id': fid,
+                'feature_type': ftype,
+                'dimension_type': dim_type,
+                'nominal_mm': round(nominal, 3),
+                'tolerance_label': tol_label,
+                'plus_tol_mm': tol_band,
+                'minus_tol_mm': -tol_band,
+                'tolerance_type': tol_type_name,
+                'inspection_method': method_name,
+                'surface_finish': f.get('surface_finish_required') or 'Standard',
+            })
+
+            ft_l = ftype.lower()
+            if 'counterbore' in ft_l or 'hole' in ft_l:
+                gdt_callouts.append({'feature_id': fid, 'symbol': '⌖', 'callout': f'True Position Ø{tol_band * 2:.3f}mm', 'applies_to': f'{ftype} #{fid}'})
+            elif 'boss' in ft_l and dim_type == 'diameter':
+                gdt_callouts.append({'feature_id': fid, 'symbol': '◎', 'callout': f'Concentricity Ø{tol_band * 2:.3f}mm', 'applies_to': f'{ftype} #{fid}'})
+            elif 'planar' in ft_l or 'pocket' in ft_l:
+                gdt_callouts.append({'feature_id': fid, 'symbol': '⏥', 'callout': f'Flatness {tol_band:.3f}mm', 'applies_to': f'{ftype} #{fid}'})
+
+        # Deduplicate GD&T callouts down to top 12
+        gdt_callouts = gdt_callouts[:12]
+        recommended_methods = [
+            {'method': m, 'count': c}
+            for m, c in sorted(method_counts.items(), key=lambda x: -x[1])
+        ]
+        est_minutes = sum(
+            (3.0 if 'Coordinate' in item['method'] else 1.5 if 'Optical' in item['method'] else 0.75) * item['count']
+            for item in recommended_methods
+        )
+
+        return {
+            "part_tolerance_spec": tolerances or f"Standard (±{base_tol_mm:g}mm)",
+            "baseline_tolerance_mm": base_tol_mm,
+            "critical_dimensions": critical_dimensions,
+            "recommended_inspection_methods": recommended_methods,
+            "estimated_inspection_time_minutes": round(est_minutes, 1),
+            "first_article_required": bool(base_tol_mm <= 0.05 or any(d['tolerance_label'].lower() in ('tight', 'precision') for d in critical_dimensions)),
+            "gd_and_t_callouts": gdt_callouts,
+        }
 
     def generate_optimization_suggestions(self, geometric_data: Dict) -> Dict:
-        return {}
+        """Identify time-saving opportunities from patterns, tool consolidation, and cycle optimization."""
+        patterns = geometric_data.get('fbm_patterns', []) or []
+        operations = geometric_data.get('fbm_operations', []) or []
+        mach_assess = geometric_data.get('machinability_assessment', {}) or {}
+        suggestions = []
+        total_savings = 0.0
 
-    def plan_quality_control(self, geometric_data: Dict) -> Dict:
-        return {}
+        # 1. Pattern programming reuse
+        pattern_count = 0
+        for p in patterns:
+            cnt = int(p.get('pattern_count') or 0)
+            if cnt > 1:
+                pattern_count += 1
+                pct = min(18.0, (cnt - 1) * 2.5)
+                total_savings += pct
+                suggestions.append({
+                    'title': f"Program {p.get('pattern_type', 'Repeated')} Pattern Once ({cnt} features)",
+                    'category': 'Pattern Optimization',
+                    'impact': 'high' if cnt >= 4 else 'medium',
+                    'estimated_time_savings_percent': round(pct, 1),
+                    'description': f"Use canned/subroutine pattern cycling for {cnt} matching features instead of individual toolpaths.",
+                    'feature_ids': [int(x) for x in (p.get('feature_ids') or []) if x is not None],
+                })
 
-    def assess_manufacturing_difficulty(self, geometric_data: Dict, material: str) -> Dict:
-        return {}
+        # 2. Tool consolidation (near-duplicate diameters within 0.5mm of same tool_type)
+        tools_by_type: Dict[str, List[float]] = {}
+        for op in operations:
+            tt = str(op.get('tool_type') or '')
+            d = float(op.get('tool_diameter') or 0.0)
+            if tt and d > 0:
+                tools_by_type.setdefault(tt, []).append(d)
+
+        consolidation_count = 0
+        for tt, diams in tools_by_type.items():
+            uniq = sorted(set(round(d, 2) for d in diams))
+            for i in range(len(uniq) - 1):
+                if 0.05 < (uniq[i + 1] - uniq[i]) <= 0.5:
+                    consolidation_count += 1
+                    pct = 3.0
+                    total_savings += pct
+                    suggestions.append({
+                        'title': f"Consolidate {tt} Sizes (Ø{uniq[i]:.2f}mm / Ø{uniq[i + 1]:.2f}mm)",
+                        'category': 'Tool Consolidation',
+                        'impact': 'medium',
+                        'estimated_time_savings_percent': pct,
+                        'description': f"Standardizing these two {tt} diameters saves a tool change and simplifies inventory.",
+                        'feature_ids': [],
+                    })
+
+        # 3. High-speed / air-time reduction hint
+        if len(operations) >= 10:
+            pct = 6.0
+            total_savings += pct
+            suggestions.append({
+                'title': 'Group Operations by Tool Diameter to Cut ATC Time',
+                'category': 'Cycle Time',
+                'impact': 'medium',
+                'estimated_time_savings_percent': pct,
+                'description': f"Re-sequencing {len(operations)} operations by tool rather than feature order reduces rapid moves and tool swaps.",
+                'feature_ids': [],
+            })
+
+        if mach_assess.get('has_undercuts'):
+            suggestions.append({
+                'title': 'Review Undercut Reliefs for 3-Axis Feasibility',
+                'category': 'DFM',
+                'impact': 'high',
+                'estimated_time_savings_percent': 0.0,
+                'description': 'Eliminating unnecessary undercuts can move this part from 5-axis to 3-axis machining.',
+                'feature_ids': [],
+            })
+
+        total_savings = round(min(total_savings, 35.0), 1)
+        return {
+            "suggestions": suggestions[:12],
+            "estimated_total_time_savings_percent": total_savings,
+            "pattern_savings_count": pattern_count,
+            "tool_consolidation_count": consolidation_count,
+        }
 
     def identify_cost_savings(self, geometric_data: Dict, quantity: int) -> List[Dict]:
-        return []
+        """Return concrete cost-saving opportunities including batch-size scaling."""
+        qty = max(int(quantity or 1), 1)
+        summary = geometric_data.get('fbm_summary', {}) or {}
+        mach_hours = float(summary.get('estimated_machining_time_hours') or 0.0)
+        setups = int(summary.get('number_of_setups') or 1)
+        patterns = geometric_data.get('fbm_patterns', []) or []
+        opportunities = []
+
+        if qty < 25:
+            opportunities.append({
+                'title': 'Increase Order Batch Size (10–25 pcs)',
+                'category': 'Volume Amortization',
+                'estimated_savings_percent': 25 if qty == 1 else 15,
+                'description': 'CAM programming and machine setup fees amortize heavily beyond prototypes (1–5 units).',
+            })
+        if mach_hours > 2.0:
+            opportunities.append({
+                'title': 'Relax Non-Critical Surface Finishes & Tolerances',
+                'category': 'Cycle Time',
+                'estimated_savings_percent': 12,
+                'description': f'Estimated {mach_hours:.1f} hrs machining time benefits strongly from coarser roughing/finishing tolerances on non-mating faces.',
+            })
+        if len(patterns) > 0:
+            opportunities.append({
+                'title': 'Leverage Repeated Feature Patterns',
+                'category': 'Programming',
+                'estimated_savings_percent': 8,
+                'description': f'{len(patterns)} geometric pattern(s) detected; subroutine programming reduces CAM setup labor.',
+            })
+        if setups > 1:
+            opportunities.append({
+                'title': 'Reduce Multi-Setup Fixturing',
+                'category': 'Fixturing',
+                'estimated_savings_percent': 10,
+                'description': f'{setups} setups estimated. Consolidating feature access to fewer orientations cuts flip time and fixture cost.',
+            })
+        return opportunities
 
     def generate_advanced_insights(self, geometric_data: Dict) -> Dict:
-        return {}
+        """Compute category/type breakdowns, time by strategy, and setup summary."""
+        features = geometric_data.get('fbm_features', []) or []
+        operations = geometric_data.get('fbm_operations', []) or []
+
+        by_category: Dict[str, int] = {}
+        by_type: Dict[str, int] = {}
+        for f in features:
+            ftype = str(f.get('feature_type') or 'Feature')
+            by_type[ftype] = by_type.get(ftype, 0) + 1
+            cat = self._classify_feature_category(ftype)
+            by_category[cat] = by_category.get(cat, 0) + 1
+
+        time_by_strategy: Dict[str, float] = {}
+        setups_map: Dict[int, Dict] = {}
+        for op in operations:
+            strat = str(op.get('strategy') or 'General')
+            t_min = float(op.get('estimated_time') or 0.0)
+            time_by_strategy[strat] = round(time_by_strategy.get(strat, 0.0) + t_min, 2)
+            setup_num = int(op.get('setup_required') or 1)
+            if setup_num not in setups_map:
+                setups_map[setup_num] = {'setup': setup_num, 'operation_count': 0, 'estimated_time_minutes': 0.0}
+            setups_map[setup_num]['operation_count'] += 1
+            setups_map[setup_num]['estimated_time_minutes'] += t_min
+
+        setup_summary = [
+            {
+                'setup': s['setup'],
+                'operation_count': s['operation_count'],
+                'estimated_time_minutes': round(s['estimated_time_minutes'], 2),
+            }
+            for s in sorted(setups_map.values(), key=lambda x: x['setup'])
+        ]
+
+        axes = {self._orientation_axis(f.get('orientation')) for f in features if f.get('orientation') is not None}
+        multi_axis_required = bool(
+            geometric_data.get('machinability_assessment', {}).get('has_undercuts')
+            or len(axes - {'Z'}) > 0
+        )
+
+        return {
+            "feature_breakdown": {
+                "total_features": len(features),
+                "by_category": by_category,
+                "by_type": by_type,
+            },
+            "time_by_strategy": time_by_strategy,
+            "setup_summary": setup_summary,
+            "multi_axis_required": multi_axis_required,
+            "orientations_detected": sorted(axes),
+        }
 
 
-# Singleton instance
-fbm_manufacturing_intelligence = FBMManufacturingIntelligence() if FBM_INTELLIGENCE_AVAILABLE else None
+# Singleton instance (always constructable with safe fallbacks)
+fbm_manufacturing_intelligence = FBMManufacturingIntelligence()
+

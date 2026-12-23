@@ -24,6 +24,7 @@ const ManufacturerDashboard = React.lazy(() => import('../pages/ManufacturerDash
 const CustomerDashboard = React.lazy(() => import('../pages/CustomerDashboard').then(module => ({ default: module.CustomerDashboard })));
 const UploadPage = React.lazy(() => import('../pages/UploadPage').then(module => ({ default: module.UploadPage })));
 const DesignQuotationsPage = React.lazy(() => import('../pages/DesignQuotationsPage').then(module => ({ default: module.DesignQuotationsPage })));
+const SmartViewPage = React.lazy(() => import('../pages/SmartViewPage'));
 
 const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
     const { isAuthenticated, authLoading } = useAuth();
@@ -92,6 +93,12 @@ export const AppRoutes = () => {
                     <Route path="/upload-internal" element={<UploadPage isInternal={true} />} />
                     <Route path="/view-quotes/:designId" element={<DesignQuotationsPage />} />
                 </Route>
+
+                <Route path="/smart-view/:designId" element={
+                    <ProtectedRoute>
+                        <SmartViewPage />
+                    </ProtectedRoute>
+                } />
             </Routes>
         </Suspense>
     );

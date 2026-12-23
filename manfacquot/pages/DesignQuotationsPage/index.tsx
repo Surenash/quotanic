@@ -32,7 +32,14 @@ import {
 
 import * as Components from '../../components';
 
-export const DesignQuotationsPage = ({ designId, navigate, onViewFiles }: { designId: string, navigate: (page: string, params?: any) => void, onViewFiles: (id: string) => void }) => {
+export const DesignQuotationsPage = ({ designId: propDesignId, navigate: propNavigate, onViewFiles: propOnViewFiles }: { designId?: string, navigate?: (page: string, params?: any) => void, onViewFiles?: (id: string) => void } = {}) => {
+    const params = useParams<{ designId: string }>();
+    const routerNavigate = useNavigate();
+    const { openViewer } = useFileViewer();
+    const designId = propDesignId || params.designId || '';
+    const navigate = propNavigate || routerNavigate;
+    const onViewFiles = propOnViewFiles || openViewer;
+
     const [quotes, setQuotes] = useState([]);
     const [design, setDesign] = useState(null);
     const [loading, setLoading] = useState(true);
@@ -153,7 +160,13 @@ export const DesignQuotationsPage = ({ designId, navigate, onViewFiles }: { desi
                         <p style={{ fontSize: '14px', color: 'var(--text-secondary)', marginBottom: '4px' }}>Quotes Received</p>
                         <p style={{ fontSize: '16px', fontWeight: '600' }}>{quotes.length}</p>
                     </div>
-                    <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'flex-end' }}>
+                    <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'flex-end', gap: '8px' }}>
+                        <CtaButton
+                            text="Smart View"
+                            primary
+                            onClick={() => navigate(`/smart-view/${designId}`)}
+                            className="button-small"
+                        />
                         <CtaButton
                             text="View 3D Design"
                             onClick={() => onViewFiles(designId)}

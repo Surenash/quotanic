@@ -1,6 +1,23 @@
 // API Client extracted from index.tsx
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '') + '/api'; // Uses env var in production
+const MEDIA_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
+
+export const resolveMediaUrl = (url?: string | null): string | null => {
+    if (!url) return null;
+    if (
+        url.startsWith('http://') ||
+        url.startsWith('https://') ||
+        url.startsWith('blob:') ||
+        url.startsWith('data:')
+    ) {
+        return url;
+    }
+    if (url.startsWith('/')) {
+        return `${MEDIA_BASE_URL}${url}`;
+    }
+    return `${MEDIA_BASE_URL}/media/${url}`;
+};
 
 export const getTokens = () => ({
     access: localStorage.getItem('accessToken'),

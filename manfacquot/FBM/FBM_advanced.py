@@ -148,19 +148,20 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
         
         while explorer.More():
             edge = explorer.Current()
-            adaptor = BRepAdaptor_Curve(topods_Edge(edge))
+            topo_edge = topods_Edge(edge)
+            adaptor = BRepAdaptor_Curve(topo_edge)
             
             # Check for helical curves (threads)
-            if adaptor.GetType() == GeomAbs_Helix or self._looks_like_thread(edge):
+            if adaptor.GetType() == GeomAbs_Helix or self._looks_like_thread(topo_edge):
                 # Get parent face to determine hole diameter
-                diameter = self._estimate_thread_diameter(edge)
-                depth = self._estimate_thread_depth(edge)
-                pitch = self._estimate_thread_pitch(edge)
+                diameter = self._estimate_thread_diameter(topo_edge)
+                depth = self._estimate_thread_depth(topo_edge)
+                pitch = self._estimate_thread_pitch(topo_edge)
                 
                 feature = AdvancedMachiningFeature(
                     feature_id=self.feature_counter,
                     feature_type=AdvancedFeatureType.HOLE_THREADED,
-                    geometry={'edge': edge},
+                    geometry={'edge': topo_edge},
                     diameter=diameter,
                     depth=depth,
                     thread_pitch=pitch,
@@ -168,7 +169,8 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                     confidence_score=0.85,
                     complexity_rating=6,
                     manufacturing_notes=["Requires thread milling or tapping"],
-                    surface_finish_required="Standard"
+                    surface_finish_required="Standard",
+                    edges=[topo_edge],
                 )
                 
                 threaded_holes.append(feature)
@@ -180,26 +182,28 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
     
     def recognize_counterbores(self) -> List[AdvancedMachiningFeature]:
         """
-        Detect counterbore holes (larger diameter shoulder + smaller hole)
+        Detect internal counterbore holes (larger diameter shoulder + smaller hole)
         """
         counterbores = []
         
-        # Look for stepped cylindrical features
+        # Look only for internal stepped cylindrical features (ignore external turned shafts)
         explorer = TopExp_Explorer(self.shape, TopAbs_FACE)
         cylindrical_faces = []
         
         while explorer.More():
             face = explorer.Current()
-            adaptor = BRepAdaptor_Surface(topods_Face(face))
+            topo_face = topods_Face(face)
+            adaptor = BRepAdaptor_Surface(topo_face)
             
             if adaptor.GetType() == GeomAbs_Cylinder:
                 cylinder = adaptor.Cylinder()
-                radius = cylinder.Radius()
-                cylindrical_faces.append((face, radius, cylinder))
+                if self._is_internal_cylinder(topo_face, cylinder):
+                    radius = cylinder.Radius()
+                    cylindrical_faces.append((topo_face, radius, cylinder))
             
             explorer.Next()
         
-        # Look for adjacent cylinders with different radii (counterbore pattern)
+        # Look for coaxial collinear cylinders with different radii (counterbore pattern)
         for i in range(len(cylindrical_faces)):
             for j in range(i + 1, len(cylindrical_faces)):
                 face1, r1, cyl1 = cylindrical_faces[i]
@@ -219,7 +223,8 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                         shoulder_depth=5.0,  # Estimate
                         confidence_score=0.9,
                         complexity_rating=4,
-                        manufacturing_notes=["Two-step drilling operation required"]
+                        manufacturing_notes=["Two-step drilling operation required"],
+                        faces=[face1, face2],
                     )
                     
                     counterbores.append(feature)
@@ -238,7 +243,8 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
         
         while explorer.More():
             face = explorer.Current()
-            adaptor = BRepAdaptor_Surface(topods_Face(face))
+            topo_face = topods_Face(face)
+            adaptor = BRepAdaptor_Surface(topo_face)
             
             # Look for conical surfaces
             if adaptor.GetType() == GeomAbs_Cone:
@@ -258,7 +264,8 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                         sink_angle=sink_angle,
                         confidence_score=0.95,
                         complexity_rating=3,
-                        manufacturing_notes=[f"Countersink at {sink_angle:.0f}°"]
+                        manufacturing_notes=[f"Countersink at {sink_angle:.0f}°"],
+                        faces=[topo_face],
                     )
                     
                     countersinks.append(feature)
@@ -284,21 +291,22 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
         
         while explorer.More():
             face = explorer.Current()
-            adaptor = BRepAdaptor_Surface(topods_Face(face))
+            topo_face = topods_Face(face)
+            adaptor = BRepAdaptor_Surface(topo_face)
             
             if adaptor.GetType() == GeomAbs_Plane:
                 plane = adaptor.Plane()
                 z_pos = plane.Location().Z()
                 
                 props = GProp_GProps()
-                brepgprop_SurfaceProperties(topods_Face(face), props)
+                brepgprop_SurfaceProperties(topo_face, props)
                 area = props.Mass()
                 
                 # Classify by Z position and area
                 if area > 1000:  # Large face = likely base
-                    base_faces.append((face, z_pos, area))
+                    base_faces.append((topo_face, z_pos, area))
                 else:  # Small face = possibly top of boss
-                    raised_faces.append((face, z_pos, area))
+                    raised_faces.append((topo_face, z_pos, area))
             
             explorer.Next()
         
@@ -308,7 +316,7 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                 if raised_z > base_z + 1.0:  # At least 1mm raised
                     # Estimate boss dimensions
                     bbox = Bnd_Box()
-                    brepbndlib_Add(topods_Face(raised_face), bbox)
+                    brepbndlib_Add(raised_face, bbox)
                     xmin, ymin, zmin, xmax, ymax, zmax = bbox.Get()
                     
                     width = xmax - xmin
@@ -336,7 +344,8 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                         manufacturing_notes=[
                             "Boss feature - machine around to leave protrusion",
                             "Consider face milling base, then profiling around boss"
-                        ]
+                        ],
+                        faces=[raised_face],
                     )
                     
                     bosses.append(feature)
@@ -381,9 +390,10 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                             "T-slot requires special T-slot cutter",
                             "Mill narrow slot first, then widen bottom with T-cutter"
                         ],
-                       alternative_strategies=[
+                        alternative_strategies=[
                             "Could use multiple setups with end mills if T-cutter unavailable"
-                        ]
+                        ],
+                        faces=list(pockets[i].faces) + list(pockets[j].faces),
                     )
                     
                     t_slots.append(feature)
@@ -432,17 +442,27 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
         return f"M{diameter:.0f}x{pitch:.1f}"
     
     def _are_coaxial(self, cyl1, cyl2) -> bool:
-        """Check if two cylinders are coaxial"""
+        """Check if two cylinders are coaxial (parallel AND collinear within 1.0mm)"""
         axis1 = cyl1.Axis()
         axis2 = cyl2.Axis()
         
-        # Check if axes are parallel
         dir1 = axis1.Direction()
         dir2 = axis2.Direction()
         
         dot_product = abs(dir1.X() * dir2.X() + dir1.Y() * dir2.Y() + dir1.Z() * dir2.Z())
-        
-        return dot_product > 0.99  # Nearly parallel
+        if dot_product <= 0.99:
+            return False
+
+        # Compute perpendicular distance between axis2.Location() and axis1 line
+        p1 = axis1.Location()
+        p2 = axis2.Location()
+        dx, dy, dz = p2.X() - p1.X(), p2.Y() - p1.Y(), p2.Z() - p1.Z()
+        ux, uy, uz = dir1.X(), dir1.Y(), dir1.Z()
+        cx = dy * uz - dz * uy
+        cy = dz * ux - dx * uz
+        cz = dx * uy - dy * ux
+        perp_dist = math.sqrt(cx * cx + cy * cy + cz * cz)
+        return perp_dist < 1.0
     
     def _forms_t_slot_pattern(self, pocket1, pocket2) -> bool:
         """Check if two pockets form a T-slot pattern"""
@@ -496,7 +516,8 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                         orientation={'x': round(direction.X(), 3), 'y': round(direction.Y(), 3), 'z': round(direction.Z(), 3)},
                         confidence_score=0.9,
                         complexity_rating=4,
-                        manufacturing_notes=["Turned cylindrical segment"]
+                        manufacturing_notes=["Turned cylindrical segment"],
+                        faces=[topo_face],
                     )
                     turning_features.append(feature)
                     self.feature_counter += 1
@@ -563,7 +584,7 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                         break
             
             if not is_redundant:
-                # Convert to advanced feature type
+                # Convert to advanced feature type while preserving face/edge references
                 af = AdvancedMachiningFeature(
                     feature_id=bf.feature_id,
                     feature_type=bf.feature_type,
@@ -579,13 +600,19 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                     surface_finish_required=bf.surface_finish_required,
                     tolerance=bf.tolerance,
                     confidence_score=0.95,
-                    complexity_rating=3
+                    complexity_rating=3,
+                    faces=list(bf.faces),
+                    edges=list(bf.edges),
                 )
                 consolidated_features.append(af)
             else:
                 print(f"  Skipping redundant basic feature: {bf.feature_type.value} (ID {bf.feature_id})")
         
         all_features = advanced_features + consolidated_features
+
+        # Guarantee unique sequential feature IDs before pattern/operation/mesh mapping
+        for new_id, feat in enumerate(all_features):
+            feat.feature_id = new_id
         
         # Pattern recognition
         print("\nRecognizing patterns...")
@@ -1234,6 +1261,7 @@ class AdvancedMachiningProcessPlanner:
             op.operation_name = new_name
             op.estimated_time = round(data['total_time'], 2)
             op.notes = f"Grouped {count} identical features. " + op.notes if count > 1 else op.notes
+            op.feature_ids = sorted({fid for fid in data['feature_ids'] if fid is not None})
             
             self.operations.append(op)
             

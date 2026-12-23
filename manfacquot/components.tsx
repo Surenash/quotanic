@@ -47,6 +47,7 @@ import {
 } from './utils/constants';
 
 export const FileViewerModal = ({ design: initialDesign, onClose }) => {
+    const navigate = useNavigate();
     const [view, setView] = useState(ViewPreset.ISO);
     const [isViewLocked, setIsViewLocked] = useState(true);
     const [activeTab, setActiveTab] = useState('viewer'); // 'viewer' or 'details'
@@ -137,6 +138,24 @@ export const FileViewerModal = ({ design: initialDesign, onClose }) => {
                         >
                             Details
                         </button>
+                        {design?.id && (
+                            <button
+                                onClick={() => { onClose(); navigate(`/smart-view/${design.id}`); }}
+                                style={{
+                                    padding: '8px 14px',
+                                    borderRadius: '6px',
+                                    border: '1px solid rgba(6, 182, 212, 0.5)',
+                                    background: 'rgba(6, 182, 212, 0.15)',
+                                    color: '#22d3ee',
+                                    cursor: 'pointer',
+                                    fontWeight: 700,
+                                    fontSize: '12px',
+                                    transition: 'all 0.2s'
+                                }}
+                            >
+                                Open Smart View
+                            </button>
+                        )}
                         <div style={{ width: '1px', background: border_color, margin: '0 8px' }} />
                         <button onClick={onClose} style={styles.modalCloseButton}><XMarkIcon style={{ width: '24px', height: '24px' }} /></button>
                     </div>
@@ -1937,6 +1956,7 @@ export const DesignThumbnail = ({ modelUrl, thumbnailUrl, designId, designName }
     );
 };
 export const QuoteRequestsPage = () => {
+    const navigate = useNavigate();
     const { openViewer: onViewFiles } = useFileViewer();
     const [requests, setRequests] = useState([]);
     const [loading, setLoading] = useState(false);
@@ -2087,6 +2107,7 @@ export const QuoteRequestsPage = () => {
                                     <td style={styles.tableCell}><span style={getStatusStyle(req.status)}>{req.status}</span></td>
                                     <td style={styles.tableCell}>
                                         <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                                            <CtaButton text="Smart View" primary onClick={() => navigate(`/smart-view/${req.designId}?quoteId=${req.id}`)} className="button-small" />
                                             <CtaButton text="View Files" onClick={() => onViewFiles(req.designId)} className="button-small" />
                                             <CtaButton
                                                 text={expandedRequestId === req.id ? "Hide Details" : "View Details"}
@@ -2427,6 +2448,7 @@ export const InternalQuotationsPage = () => {
                                     <td style={styles.tableCell}><strong style={{color: 'var(--neon-cyan)', fontSize: '16px'}}>${req.price}</strong></td>
                                     <td style={styles.tableCell}>
                                         <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                                            <CtaButton text="Smart View" primary onClick={() => navigate(`/smart-view/${req.designId}?quoteId=${req.id}`)} className="button-small" />
                                             <CtaButton
                                                 text={expandedRequestId === req.id ? "Hide Analysis" : "View Analysis"}
                                                 onClick={() => setExpandedRequestId(expandedRequestId === req.id ? null : req.id)}
@@ -3296,7 +3318,7 @@ export const CustomerDesignsPage = () => {
                                 <td style={styles.tableCell}><span style={getStatusStyle(design.status)}>{design.status_display || design.status}</span></td>
                                 <td style={styles.tableCell}>
                                     <div style={{ display: 'flex', gap: '8px' }}>
-                                        {design.status === 'analysis_complete' && (
+                                        {['analysis_complete', 'quoted', 'ordered'].includes(design.status) && (
                                             <CtaButton
                                                 text="View Quotes"
                                                 onClick={() => navigate(`/view-quotes/${design.id}`)}
@@ -3304,6 +3326,7 @@ export const CustomerDesignsPage = () => {
                                                 primary
                                             />
                                         )}
+                                        <CtaButton text="Smart View" onClick={() => navigate(`/smart-view/${design.id}`)} className="button-small" />
                                         <CtaButton text="View Files" onClick={() => onViewFiles(design.id)} className="button-small" />
                                         <CtaButton text="Delete" onClick={() => handleDelete(design)} className="button-small-danger" />
                                     </div>

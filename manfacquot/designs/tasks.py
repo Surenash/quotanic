@@ -330,7 +330,7 @@ def perform_advanced_analysis(file_path, file_extension):
     return analysis_results
 
 
-def perform_fbm_analysis(file_path, file_extension, material="Aluminum", quantity=1):
+def perform_fbm_analysis(file_path, file_extension, material="Aluminum", quantity=1, tolerances=None, return_planner=False):
     """
     Performs Feature-Based Machining (FBM) analysis using the FBM system.
     Detects 40+ feature types, generates machining operations, and provides 
@@ -348,7 +348,11 @@ def perform_fbm_analysis(file_path, file_extension, material="Aluminum", quantit
     
     try:
         # Run FBM analysis
-        fbm_result = fbm_analyzer.analyze_file(file_path)
+        if return_planner:
+            fbm_result, planner = fbm_analyzer.analyze_file(file_path, return_planner=True)
+        else:
+            fbm_result = fbm_analyzer.analyze_file(file_path)
+            planner = None
         
         if not fbm_result.get('fbm_available', False):
             error_msg = fbm_result.get('error', 'Unknown FBM error')
@@ -443,6 +447,7 @@ def perform_fbm_analysis(file_path, file_extension, material="Aluminum", quantit
                     geometric_data=analysis_results,
                     material=material or "Aluminum",
                     quantity=int(quantity or 1),
+                    tolerances=tolerances,
                 )
                 
                 # Add intelligence report to analysis results
@@ -456,6 +461,8 @@ def perform_fbm_analysis(file_path, file_extension, material="Aluminum", quantit
                 "error": str(intel_error)
             }
         
+        if return_planner:
+            return analysis_results, planner
         return analysis_results
         
     except Exception as e:
@@ -757,13 +764,16 @@ def analyze_cad_file(self, design_id):
                         error_message = "STL processing library (numpy-stl) not available."
 
                 elif file_extension in ['.step', '.stp', '.iges', '.igs']:
+                    planner = None
                     try:
                         logger.info(f"Attempting FBM analysis for {file_extension} file...")
-                        geometric_data = perform_fbm_analysis(
+                        geometric_data, planner = perform_fbm_analysis(
                             local_file_path,
                             file_extension,
                             material=design_material,
                             quantity=design_quantity,
+                            tolerances=design_tolerances,
+                            return_planner=True,
                         )
                         analysis_successful = True
                         logger.info("FBM analysis successful")
@@ -771,22 +781,54 @@ def analyze_cad_file(self, design_id):
                         error_message = f"FBM analysis failed: {fbm_error}"
                         logger.error(error_message)
 
-                    # Generate view file (GLB with STL fallback)
+                    # Generate feature-mapped STL + JSON sidecar (crash-proof), fallback to simple STL conversion
                     try:
-                        view_file_path = generate_glb_from_step(local_file_path)
-                        if view_file_path and os.path.exists(view_file_path):
-                            view_ext = os.path.splitext(view_file_path)[1].lower()
-                            view_file_key = s3_file_key.rsplit('.', 1)[0] + '_view' + view_ext
-                            geometric_data['view_file_key'] = view_file_key
+                        exported_meta = None
+                        if planner is not None and getattr(planner, 'recognizer', None) is not None:
+                            from .feature_mesh import export_feature_mapped_stl
+                            view_stl_path = local_file_path.rsplit('.', 1)[0] + '_view.stl'
+                            feature_map_path = local_file_path.rsplit('.', 1)[0] + '_features.json'
+                            exported_meta = export_feature_mapped_stl(
+                                planner.recognizer.shape,
+                                planner.recognizer.features,
+                                view_stl_path,
+                                feature_map_path,
+                            )
+                            if exported_meta and os.path.exists(view_stl_path):
+                                view_file_path = view_stl_path
+                                view_file_key = s3_file_key.rsplit('.', 1)[0] + '_view.stl'
+                                feature_mesh_key = s3_file_key.rsplit('.', 1)[0] + '_features.json'
+                                geometric_data['view_file_key'] = view_file_key
+                                geometric_data['feature_mesh_key'] = feature_mesh_key
 
-                            if not settings.USE_LOCAL_STORAGE and s3_client is not None:
-                                try:
-                                    s3_client.upload_file(view_file_path, settings.AWS_STORAGE_BUCKET_NAME, view_file_key)
-                                    logger.info(f"Successfully uploaded view file to S3: {view_file_key}")
-                                except Exception as s3_err:
-                                    logger.error(f"Failed to upload view file to S3: {s3_err}")
+                                if not settings.USE_LOCAL_STORAGE and s3_client is not None:
+                                    try:
+                                        s3_client.upload_file(view_stl_path, settings.AWS_STORAGE_BUCKET_NAME, view_file_key)
+                                        s3_client.upload_file(
+                                            feature_map_path,
+                                            settings.AWS_STORAGE_BUCKET_NAME,
+                                            feature_mesh_key,
+                                            ExtraArgs={'ContentType': 'application/json'},
+                                        )
+                                        logger.info(f"Uploaded feature-mapped view & sidecar to S3: {view_file_key}, {feature_mesh_key}")
+                                    except Exception as s3_err:
+                                        logger.error(f"Failed to upload feature-mapped view/sidecar to S3: {s3_err}")
 
-                            logger.info(f"Successfully generated view file: {view_file_key}")
+                        if not view_file_path:
+                            view_file_path = generate_glb_from_step(local_file_path)
+                            if view_file_path and os.path.exists(view_file_path):
+                                view_ext = os.path.splitext(view_file_path)[1].lower()
+                                view_file_key = s3_file_key.rsplit('.', 1)[0] + '_view' + view_ext
+                                geometric_data['view_file_key'] = view_file_key
+
+                                if not settings.USE_LOCAL_STORAGE and s3_client is not None:
+                                    try:
+                                        s3_client.upload_file(view_file_path, settings.AWS_STORAGE_BUCKET_NAME, view_file_key)
+                                        logger.info(f"Successfully uploaded view file to S3: {view_file_key}")
+                                    except Exception as s3_err:
+                                        logger.error(f"Failed to upload view file to S3: {s3_err}")
+
+                                logger.info(f"Successfully generated fallback view file: {view_file_key}")
                     except Exception as view_err:
                         logger.warning(f"View file generation failed (non-critical): {view_err}")
 

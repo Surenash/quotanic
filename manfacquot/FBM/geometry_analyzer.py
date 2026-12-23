@@ -78,6 +78,7 @@ class GeometryAnalyzer:
         # Generate risks and suggestions
         analysis.manufacturing_risks = self.identify_risks(analysis)
         analysis.suggested_strategies = self.suggest_strategies(analysis)
+        self.overall_analysis = analysis
         
         return analysis
     

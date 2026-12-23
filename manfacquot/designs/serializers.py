@@ -49,6 +49,7 @@ class DesignSerializer(serializers.ModelSerializer):
     status_display = serializers.CharField(source='get_status_display', read_only=True)
     view_url = serializers.SerializerMethodField()
     thumbnail_url = serializers.SerializerMethodField()
+    feature_map_url = serializers.SerializerMethodField()
 
     class Meta:
         model = Design
@@ -78,13 +79,14 @@ class DesignSerializer(serializers.ModelSerializer):
             'status_display', # Read-only display
             'view_url',
             'thumbnail_url',
+            'feature_map_url',
             'geometric_data', # Typically read-only, populated by backend analysis
             'created_at',
             'updated_at'
         ]
         read_only_fields = [
             'id', 'customer', 'customer_email', 's3_file_key', 'status', 'is_internal',
-            'status_display', 'view_url', 'thumbnail_url',
+            'status_display', 'view_url', 'thumbnail_url', 'feature_map_url',
             'geometric_data', 'created_at', 'updated_at'
         ]
 
@@ -111,6 +113,28 @@ class DesignSerializer(serializers.ModelSerializer):
                 return url
             except Exception:
                 return None
+
+    def get_feature_map_url(self, obj):
+        """
+        Returns the URL for the JSON feature-to-triangle mesh map sidecar.
+        """
+        if not obj.geometric_data:
+            return None
+
+        target_key = obj.geometric_data.get('feature_mesh_key')
+        if not target_key:
+            return None
+
+        if settings.USE_LOCAL_STORAGE:
+            return f"{settings.MEDIA_URL}{target_key}"
+        try:
+            return _get_s3_client().generate_presigned_url(
+                ClientMethod='get_object',
+                Params={'Bucket': settings.AWS_STORAGE_BUCKET_NAME, 'Key': target_key},
+                ExpiresIn=3600,
+            )
+        except Exception:
+            return None
 
     def get_view_url(self, obj):
         """
@@ -257,7 +281,7 @@ class FBMFeatureSerializer(serializers.Serializer):
     length = serializers.FloatField(allow_null=True, required=False)
     area = serializers.FloatField(allow_null=True, required=False)
     volume = serializers.FloatField(allow_null=True, required=False)
-    orientation = serializers.CharField(allow_null=True, required=False)
+    orientation = serializers.JSONField(allow_null=True, required=False)
     accessibility = serializers.CharField(allow_null=True, required=False)
     surface_finish_required = serializers.CharField(allow_null=True, required=False)
     tolerance = serializers.CharField(allow_null=True, required=False)
@@ -282,6 +306,9 @@ class FBMOperationSerializer(serializers.Serializer):
     """Serializer for FBM machining operations"""
     operation_id = serializers.IntegerField()
     operation_name = serializers.CharField()
+    feature_id = serializers.IntegerField(required=False, allow_null=True)
+    feature_ids = serializers.ListField(child=serializers.IntegerField(), required=False)
+    feature_type = serializers.CharField(required=False, allow_null=True)
     strategy = serializers.CharField()
     tool_type = serializers.CharField()
     tool_diameter = serializers.FloatField()
@@ -324,11 +351,13 @@ class FBMAnalysisSerializer(serializers.Serializer):
     fbm_features = FBMFeatureSerializer(many=True, required=False)
     fbm_operations = FBMOperationSerializer(many=True, required=False)
     fbm_patterns = FBMPatternSerializer(many=True, required=False)
+    fbm_geometry_analysis = serializers.DictField(required=False)
     
     # Manufacturing intelligence
     feature_types_detected = serializers.ListField(child=serializers.CharField(), required=False)
     has_advanced_features = serializers.BooleanField(required=False)
     manufacturing_risks = serializers.ListField(child=serializers.CharField(), required=False)
+    manufacturing_intelligence = serializers.DictField(required=False)
     
     # Summary
     fbm_summary = serializers.DictField(required=False)
