@@ -61,6 +61,7 @@ class AdvancedFeatureType(Enum):
     
     # Advanced Holes
     HOLE_THREADED = "Threaded Hole"
+    THREAD_EXTERNAL = "External Thread"
     HOLE_COUNTERBORE = "Counterbore Hole"
     HOLE_COUNTERSINK = "Countersink Hole"
     HOLE_TAPERED = "Tapered Hole"
@@ -75,6 +76,7 @@ class AdvancedFeatureType(Enum):
     # Protrusions (Additive Features)
     BOSS_CIRCULAR = "Circular Boss"
     BOSS_RECTANGULAR = "Rectangular Boss"
+    TURNED_TAPER = "Turned Taper"
     RIB = "Rib"
     STUD = "Stud"
     LUG = "Lug"
@@ -138,497 +140,1725 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
         self.geometry_analyzer = None
         self.detected_patterns: List[FeaturePattern] = []
         
-    def recognize_threaded_holes(self) -> List[AdvancedMachiningFeature]:
-        """
-        Detect threaded holes by looking for helical curves/surfaces
-        """
-        threaded_holes = []
-        
-        explorer = TopExp_Explorer(self.shape, TopAbs_EDGE)
-        
-        while explorer.More():
-            edge = explorer.Current()
-            topo_edge = topods_Edge(edge)
-            adaptor = BRepAdaptor_Curve(topo_edge)
-            
-            # Check for helical curves (threads)
-            if adaptor.GetType() == GeomAbs_Helix or self._looks_like_thread(topo_edge):
-                # Get parent face to determine hole diameter
-                diameter = self._estimate_thread_diameter(topo_edge)
-                depth = self._estimate_thread_depth(topo_edge)
-                pitch = self._estimate_thread_pitch(topo_edge)
-                
-                feature = AdvancedMachiningFeature(
-                    feature_id=self.feature_counter,
-                    feature_type=AdvancedFeatureType.HOLE_THREADED,
-                    geometry={'edge': topo_edge},
-                    diameter=diameter,
-                    depth=depth,
-                    thread_pitch=pitch,
-                    thread_type=self._classify_thread(diameter, pitch),
-                    confidence_score=0.85,
-                    complexity_rating=6,
-                    manufacturing_notes=["Requires thread milling or tapping"],
-                    surface_finish_required="Standard",
-                    edges=[topo_edge],
-                )
-                
-                threaded_holes.append(feature)
-                self.feature_counter += 1
-            
-            explorer.Next()
-        
-        return threaded_holes
-    
-    def recognize_counterbores(self) -> List[AdvancedMachiningFeature]:
-        """
-        Detect internal counterbore holes (larger diameter shoulder + smaller hole)
-        """
-        counterbores = []
-        
-        # Look only for internal stepped cylindrical features (ignore external turned shafts)
-        explorer = TopExp_Explorer(self.shape, TopAbs_FACE)
-        cylindrical_faces = []
-        
-        while explorer.More():
-            face = explorer.Current()
-            topo_face = topods_Face(face)
-            adaptor = BRepAdaptor_Surface(topo_face)
-            
-            if adaptor.GetType() == GeomAbs_Cylinder:
-                cylinder = adaptor.Cylinder()
-                if self._is_internal_cylinder(topo_face, cylinder):
-                    radius = cylinder.Radius()
-                    cylindrical_faces.append((topo_face, radius, cylinder))
-            
-            explorer.Next()
-        
-        # Look for coaxial collinear cylinders with different radii (counterbore pattern)
-        for i in range(len(cylindrical_faces)):
-            for j in range(i + 1, len(cylindrical_faces)):
-                face1, r1, cyl1 = cylindrical_faces[i]
-                face2, r2, cyl2 = cylindrical_faces[j]
-                
-                # Check if cylinders are coaxial and one is larger
-                if self._are_coaxial(cyl1, cyl2) and abs(r1 - r2) > 0.5:
-                    larger_r = max(r1, r2)
-                    smaller_r = min(r1, r2)
-                    
-                    feature = AdvancedMachiningFeature(
-                        feature_id=self.feature_counter,
-                        feature_type=AdvancedFeatureType.HOLE_COUNTERBORE,
-                        geometry={'face1': face1, 'face2': face2},
-                        diameter=2 * smaller_r,
-                        shoulder_diameter=2 * larger_r,
-                        shoulder_depth=5.0,  # Estimate
-                        confidence_score=0.9,
-                        complexity_rating=4,
-                        manufacturing_notes=["Two-step drilling operation required"],
-                        faces=[face1, face2],
-                    )
-                    
-                    counterbores.append(feature)
-                    self.feature_counter += 1
-                    break
-        
-        return counterbores
-    
-    def recognize_countersinks(self) -> List[AdvancedMachiningFeature]:
-        """
-        Detect countersink holes (conical entry + cylindrical hole)
-        """
-        countersinks = []
-        
-        explorer = TopExp_Explorer(self.shape, TopAbs_FACE)
-        
-        while explorer.More():
-            face = explorer.Current()
-            topo_face = topods_Face(face)
-            adaptor = BRepAdaptor_Surface(topo_face)
-            
-            # Look for conical surfaces
-            if adaptor.GetType() == GeomAbs_Cone:
-                cone = adaptor.Cone()
-                semi_angle = cone.SemiAngle()
-                sink_angle = math.degrees(semi_angle) * 2  # Full angle
-                
-                # Common countersink angles: 82°, 90°, 100°, 120°
-                if 75 < sink_angle < 125:
-                    apex_radius = cone.RefRadius()
-                    
-                    feature = AdvancedMachiningFeature(
-                        feature_id=self.feature_counter,
-                        feature_type=AdvancedFeatureType.HOLE_COUNTERSINK,
-                        geometry={'cone': cone},
-                        diameter=2 * apex_radius,
-                        sink_angle=sink_angle,
-                        confidence_score=0.95,
-                        complexity_rating=3,
-                        manufacturing_notes=[f"Countersink at {sink_angle:.0f}°"],
-                        faces=[topo_face],
-                    )
-                    
-                    countersinks.append(feature)
-                    self.feature_counter += 1
-            
-            explorer.Next()
-        
-        return countersinks
-    
-    def recognize_bosses(self) -> List[AdvancedMachiningFeature]:
-        """
-        Detect boss features (raised protrusions)
-        These are material to LEAVE, not remove
-        """
-        bosses = []
-        
-        # Bosses are typically detected by looking at the negative space
-        # They appear as protrusions above the base surface
-        
-        explorer = TopExp_Explorer(self.shape, TopAbs_FACE)
-        base_faces = []
-        raised_faces = []
-        
-        while explorer.More():
-            face = explorer.Current()
-            topo_face = topods_Face(face)
-            adaptor = BRepAdaptor_Surface(topo_face)
-            
-            if adaptor.GetType() == GeomAbs_Plane:
-                plane = adaptor.Plane()
-                z_pos = plane.Location().Z()
-                
-                props = GProp_GProps()
-                brepgprop_SurfaceProperties(topo_face, props)
-                area = props.Mass()
-                
-                # Classify by Z position and area
-                if area > 1000:  # Large face = likely base
-                    base_faces.append((topo_face, z_pos, area))
-                else:  # Small face = possibly top of boss
-                    raised_faces.append((topo_face, z_pos, area))
-            
-            explorer.Next()
-        
-        # Find raised faces above base
-        for raised_face, raised_z, raised_area in raised_faces:
-            for base_face, base_z, base_area in base_faces:
-                if raised_z > base_z + 1.0:  # At least 1mm raised
-                    # Estimate boss dimensions
-                    bbox = Bnd_Box()
-                    brepbndlib_Add(raised_face, bbox)
-                    xmin, ymin, zmin, xmax, ymax, zmax = bbox.Get()
-                    
-                    width = xmax - xmin
-                    length = ymax - ymin
-                    height = raised_z - base_z
-                    
-                    # Classify boss type
-                    aspect_ratio = max(width, length) / (min(width, length) + 0.001)
-                    
-                    if aspect_ratio < 1.5:
-                        boss_type = AdvancedFeatureType.BOSS_CIRCULAR
-                    else:
-                        boss_type = AdvancedFeatureType.BOSS_RECTANGULAR
-                    
-                    feature = AdvancedMachiningFeature(
-                        feature_id=self.feature_counter,
-                        feature_type=boss_type,
-                        geometry={'top_face': raised_face, 'base_face': base_face},
-                        width=width,
-                        length=length,
-                        height=height,
-                        area=raised_area,
-                        confidence_score=0.75,
-                        complexity_rating=5,
-                        manufacturing_notes=[
-                            "Boss feature - machine around to leave protrusion",
-                            "Consider face milling base, then profiling around boss"
-                        ],
-                        faces=[raised_face],
-                    )
-                    
-                    bosses.append(feature)
-                    self.feature_counter += 1
-                    break
-        
-        return bosses
-    
-    def recognize_t_slots(self) -> List[AdvancedMachiningFeature]:
-        """
-        Detect T-slot features (T-shaped grooves for hold-down bolts)
-        """
-        t_slots = []
-        
-        # T-slots have characteristic geometry: narrow slot opening to wider slot
-        # Look for combinations of rectangular pockets
-        
-        pockets = self.recognize_pockets()
-        
-        # Analyze pocket relationships to find T-slot patterns
-        for i in range(len(pockets)):
-            for j in range(i + 1, len(pockets)):
-                # Check if pockets are adjacent and form T shape
-                if self._forms_t_slot_pattern(pockets[i], pockets[j]):
-                    p1_width = pockets[i].width
-                    p2_width = pockets[j].width
-                    
-                    slot_width = min(p1_width, p2_width)
-                    head_width = max(p1_width, p2_width)
-                    
-                    feature = AdvancedMachiningFeature(
-                        feature_id=self.feature_counter,
-                        feature_type=AdvancedFeatureType.T_SLOT,
-                        geometry={'pocket1': pockets[i].geometry, 'pocket2': pockets[j].geometry},
-                        width=slot_width,
-                        slot_width=slot_width,
-                        head_width=head_width,
-                        slot_depth=max(pockets[i].depth, pockets[j].depth),
-                        confidence_score=0.8,
-                        complexity_rating=7,
-                        manufacturing_notes=[
-                            "T-slot requires special T-slot cutter",
-                            "Mill narrow slot first, then widen bottom with T-cutter"
-                        ],
-                        alternative_strategies=[
-                            "Could use multiple setups with end mills if T-cutter unavailable"
-                        ],
-                        faces=list(pockets[i].faces) + list(pockets[j].faces),
-                    )
-                    
-                    t_slots.append(feature)
-                    self.feature_counter += 1
-                    break
-        
-        return t_slots
-    
-    # Helper methods
-    
-    def _looks_like_thread(self, edge) -> bool:
-        """Check if edge geometry resembles a thread"""
-        # Simplified check - in production would analyze curve more thoroughly
-        return False
-    
-    def _estimate_thread_diameter(self, edge) -> float:
-        """Estimate thread diameter from edge"""
-        return 6.0  # Placeholder
-    
-    def _estimate_thread_depth(self, edge) -> float:
-        """Estimate thread depth"""
-        return 10.0  # Placeholder
-    
-    def _estimate_thread_pitch(self, edge) -> float:
-        """Estimate thread pitch"""
-        return 1.0  # Placeholder - standard M6
-    
-    def _classify_thread(self, diameter: float, pitch: float) -> str:
-        """Classify thread type based on diameter and pitch"""
-        # Common metric threads
-        thread_specs = {
-            (3.0, 0.5): "M3x0.5",
-            (4.0, 0.7): "M4x0.7",
-            (5.0, 0.8): "M5x0.8",
-            (6.0, 1.0): "M6x1.0",
-            (8.0, 1.25): "M8x1.25",
-            (10.0, 1.5): "M10x1.5",
-            (12.0, 1.75): "M12x1.75",
-        }
-        
-        # Find closest match
-        for (d, p), name in thread_specs.items():
-            if abs(diameter - d) < 0.5 and abs(pitch - p) < 0.2:
-                return name
-        
-        return f"M{diameter:.0f}x{pitch:.1f}"
-    
-    def _are_coaxial(self, cyl1, cyl2) -> bool:
-        """Check if two cylinders are coaxial (parallel AND collinear within 1.0mm)"""
-        axis1 = cyl1.Axis()
-        axis2 = cyl2.Axis()
-        
-        dir1 = axis1.Direction()
-        dir2 = axis2.Direction()
-        
-        dot_product = abs(dir1.X() * dir2.X() + dir1.Y() * dir2.Y() + dir1.Z() * dir2.Z())
-        if dot_product <= 0.99:
-            return False
+    def _collect_candidate_axes(self, topo) -> List[Tuple[Tuple[float, float, float], Tuple[float, float, float]]]:
+        """Collect deduplicated coaxial axes from cylinders/cones in the shape, plus world X/Y/Z."""
+        from brep_utils import are_axes_coaxial, canonical_direction, _to_xyz
+        axes: List[Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = []
+        for f_idx in range(1, topo.num_faces + 1):
+            face = topo.face_by_index(f_idx)
+            try:
+                ad = BRepAdaptor_Surface(face)
+                st = ad.GetType()
+                if st == GeomAbs_Cylinder:
+                    ax = ad.Cylinder().Axis()
+                elif st == GeomAbs_Cone:
+                    ax = ad.Cone().Axis()
+                elif st == GeomAbs_Torus:
+                    ax = ad.Torus().Axis()
+                else:
+                    continue
+                loc = _to_xyz(ax.Location())
+                dr = canonical_direction(*_to_xyz(ax.Direction()))
+                if not any(are_axes_coaxial(loc, dr, a_loc, a_dir) for a_loc, a_dir in axes):
+                    axes.append((loc, dr))
+            except Exception:
+                continue
+        # Add world origin axes as fallback
+        for dr in ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)):
+            if not any(are_axes_coaxial((0.0, 0.0, 0.0), dr, a_loc, a_dir) for a_loc, a_dir in axes):
+                axes.append(((0.0, 0.0, 0.0), dr))
+        return axes
 
-        # Compute perpendicular distance between axis2.Location() and axis1 line
-        p1 = axis1.Location()
-        p2 = axis2.Location()
-        dx, dy, dz = p2.X() - p1.X(), p2.Y() - p1.Y(), p2.Z() - p1.Z()
-        ux, uy, uz = dir1.X(), dir1.Y(), dir1.Z()
-        cx = dy * uz - dz * uy
-        cy = dz * ux - dx * uz
-        cz = dx * uy - dy * ux
-        perp_dist = math.sqrt(cx * cx + cy * cy + cz * cz)
-        return perp_dist < 1.0
-    
-    def _forms_t_slot_pattern(self, pocket1, pocket2) -> bool:
-        """Check if two pockets form a T-slot pattern"""
-        # Simplified check - would need more sophisticated geometry analysis
-        # Check if one pocket is significantly wider than the other
-        w1, w2 = pocket1.width, pocket2.width
-        
-        if w1 > 0 and w2 > 0:
-            ratio = max(w1, w2) / min(w1, w2)
-            return ratio > 1.5 and ratio < 3.0
-        
-        return False
-    
-    def recognize_turning_features(self) -> List[AdvancedMachiningFeature]:
-        """Detect external cylindrical features for turning"""
-        turning_features = []
-        if not self.shape: return []
-        
-        explorer = TopExp_Explorer(self.shape, TopAbs_FACE)
-        while explorer.More():
-            face = explorer.Current()
-            topo_face = topods_Face(face)
-            adaptor = BRepAdaptor_Surface(topo_face)
-            
-            if adaptor.GetType() == GeomAbs_Cylinder:
-                cylinder = adaptor.Cylinder()
-                # Check if it's external (shaft/boss)
-                # Reuse the _is_internal_cylinder logic from base if possible, 
-                # or implement here if not available.
-                # Since I added it to FBM_core, I can use it.
-                is_internal = self._is_internal_cylinder(topo_face, cylinder)
-                
-                if not is_internal:
-                    radius = round(cylinder.Radius(), 4)
-                    diameter = round(2 * radius, 3)
-                    
-                    props = GProp_GProps()
-                    brepgprop_SurfaceProperties(topo_face, props)
-                    area = props.Mass()
-                    length = area / (2 * math.pi * radius) if radius > 0 else 0
-                    
-                    axis = cylinder.Axis()
-                    direction = axis.Direction()
-                    
-                    feature = AdvancedMachiningFeature(
+    def _fit_helix_to_points(
+        self,
+        pts: List[Tuple[float, float, float]],
+        axis_loc: Tuple[float, float, float],
+        axis_dir: Tuple[float, float, float],
+    ) -> Optional[Dict[str, float]]:
+        """
+        Test whether a sampled 3D curve lies on a helix around (axis_loc, axis_dir).
+        Returns dict {pitch, r_mean, r_min, r_max, t_min, t_max, r2, sweep_rad} or None.
+        """
+        from brep_utils import _cross, _norm
+        if len(pts) < 8:
+            return None
+
+        ref = (1.0, 0.0, 0.0) if abs(axis_dir[0]) < 0.9 else (0.0, 1.0, 0.0)
+        e1 = _cross(axis_dir, ref)
+        e1_len = _norm(e1)
+        if e1_len < 1e-12:
+            return None
+        e1 = (e1[0] / e1_len, e1[1] / e1_len, e1[2] / e1_len)
+        e2 = _cross(axis_dir, e1)
+
+        rs: List[float] = []
+        ts: List[float] = []
+        thetas: List[float] = []
+        for p in pts:
+            vx = p[0] - axis_loc[0]
+            vy = p[1] - axis_loc[1]
+            vz = p[2] - axis_loc[2]
+            t = vx * axis_dir[0] + vy * axis_dir[1] + vz * axis_dir[2]
+            c1 = vx * e1[0] + vy * e1[1] + vz * e1[2]
+            c2 = vx * e2[0] + vy * e2[1] + vz * e2[2]
+            r = math.sqrt(c1 * c1 + c2 * c2)
+            rs.append(r)
+            ts.append(t)
+            thetas.append(math.atan2(c2, c1))
+
+        r_mean = sum(rs) / len(rs)
+        if r_mean <= 0.5:
+            return None
+        r_var = sum((r - r_mean) ** 2 for r in rs) / len(rs)
+        r_std = math.sqrt(r_var)
+        if (r_std / r_mean) >= 0.12:
+            return None
+
+        # Unwrap polar angles
+        unwrapped = [thetas[0]]
+        for i in range(1, len(thetas)):
+            d = thetas[i] - thetas[i - 1]
+            while d > math.pi:
+                d -= 2.0 * math.pi
+            while d < -math.pi:
+                d += 2.0 * math.pi
+            unwrapped.append(unwrapped[-1] + d)
+
+        # Require monotonic sweep >= 90 deg (0.5 * pi)
+        sweep = unwrapped[-1] - unwrapped[0]
+        if abs(sweep) < 0.5 * math.pi:
+            return None
+        # Allow tiny numerical jitter but enforce overall monotonicity
+        sign = 1.0 if sweep > 0 else -1.0
+        bad_steps = sum(
+            1 for i in range(1, len(unwrapped))
+            if (unwrapped[i] - unwrapped[i - 1]) * sign < -0.05
+        )
+        if bad_steps > max(1, len(unwrapped) // 10):
+            return None
+
+        # Linear regression z = m * theta + b
+        n = float(len(unwrapped))
+        th_mean = sum(unwrapped) / n
+        t_mean = sum(ts) / n
+        sxx = sum((th - th_mean) ** 2 for th in unwrapped)
+        if sxx < 1e-9:
+            return None
+        sxy = sum((th - th_mean) * (t - t_mean) for th, t in zip(unwrapped, ts))
+        slope = sxy / sxx
+        intercept = t_mean - slope * th_mean
+        ss_res = sum((t - (slope * th + intercept)) ** 2 for th, t in zip(unwrapped, ts))
+        ss_tot = sum((t - t_mean) ** 2 for t in ts)
+        if ss_tot < 1e-9:
+            return None
+        r2 = 1.0 - (ss_res / ss_tot)
+        if r2 < 0.90:
+            return None
+
+        pitch = 2.0 * math.pi * abs(slope)
+        if not (0.25 <= pitch <= 12.0):
+            return None
+
+        return {
+            'pitch': pitch,
+            'r_mean': r_mean,
+            'r_min': min(rs),
+            'r_max': max(rs),
+            't_min': min(ts),
+            't_max': max(ts),
+            'r2': r2,
+            'sweep_rad': abs(sweep),
+        }
+
+    def _sample_bspline_face_curves(self, face: Any, topo, n_samples: int = 24) -> List[List[Tuple[float, float, float]]]:
+        """Extract sampled 3D curves from B-spline boundary edges and U/V iso-curves."""
+        from OCC.Core.GeomAbs import GeomAbs_BSplineCurve
+        curves: List[List[Tuple[float, float, float]]] = []
+
+        # 1. Boundary BSpline edges
+        for edge in topo.face_edges(face):
+            try:
+                c = BRepAdaptor_Curve(edge)
+                if c.GetType() == GeomAbs_BSplineCurve:
+                    t0, t1 = c.FirstParameter(), c.LastParameter()
+                    if math.isfinite(t0) and math.isfinite(t1) and abs(t1 - t0) > 1e-9:
+                        pts = []
+                        for i in range(n_samples):
+                            t = t0 + (t1 - t0) * (i / max(n_samples - 1, 1))
+                            p = c.Value(t)
+                            pts.append((float(p.X()), float(p.Y()), float(p.Z())))
+                        curves.append(pts)
+            except Exception:
+                continue
+
+        # 2. Iso-curves across UV domain as fallback/supplement (for ruled helical flanks)
+        try:
+            u_min, u_max, v_min, v_max = breptools_UVBounds(face)
+            surf = BRepAdaptor_Surface(face)
+            for frac in (0.0, 0.5, 1.0):
+                u_val = u_min + (u_max - u_min) * frac
+                pts_v = []
+                for i in range(n_samples):
+                    v_val = v_min + (v_max - v_min) * (i / max(n_samples - 1, 1))
+                    p = surf.Value(u_val, v_val)
+                    pts_v.append((float(p.X()), float(p.Y()), float(p.Z())))
+                curves.append(pts_v)
+            for frac in (0.0, 0.5, 1.0):
+                v_val = v_min + (v_max - v_min) * frac
+                pts_u = []
+                for i in range(n_samples):
+                    u_val = u_min + (u_max - u_min) * (i / max(n_samples - 1, 1))
+                    p = surf.Value(u_val, v_val)
+                    pts_u.append((float(p.X()), float(p.Y()), float(p.Z())))
+                curves.append(pts_u)
+        except Exception:
+            pass
+
+        return curves
+
+    def _vote_thread_internal(self, face_indices: List[int], topo, axis_loc, axis_dir) -> bool:
+        """Majority vote whether a thread face group is internal (hole) or external (shaft)."""
+        from brep_utils import is_internal_revolved_face
+        internal_votes = 0
+        external_votes = 0
+        for idx in face_indices:
+            face = topo.face_by_index(idx)
+            if face is None:
+                continue
+            if is_internal_revolved_face(face, axis_loc, axis_dir):
+                internal_votes += 1
+            else:
+                external_votes += 1
+        return internal_votes > external_votes
+
+    def recognize_threads(self, topo=None, claimed_faces=None) -> List[AdvancedMachiningFeature]:
+        """
+        Detect modeled threads (both internal threaded holes and external threads):
+        - Detector A: Helical B-Spline surfaces & curves (+ adjacent crest/root/runout faces)
+        - Detector B: Periodic revolved conical V-grooves (>= 4 alternating flanks)
+        """
+        from brep_utils import (
+            are_axes_coaxial,
+            canonical_direction,
+            compute_faces_metrics,
+            face_axial_interval,
+            face_radial_interval,
+            group_coaxial_faces,
+            is_internal_revolved_face,
+            _to_xyz,
+        )
+        if topo is None:
+            topo = self._get_topo()
+        if claimed_faces is None:
+            claimed_faces = set()
+
+        threads: List[AdvancedMachiningFeature] = []
+        candidate_axes = self._collect_candidate_axes(topo)
+
+        # ---- Detector A: Helical B-Spline Surfaces ----
+        helical_hits: List[Dict[str, Any]] = []
+        for f_idx in range(1, topo.num_faces + 1):
+            if f_idx in claimed_faces:
+                continue
+            face = topo.face_by_index(f_idx)
+            try:
+                ad = BRepAdaptor_Surface(face)
+                if ad.GetType() != GeomAbs_BSplineSurface:
+                    continue
+            except Exception:
+                continue
+
+            curves = self._sample_bspline_face_curves(face, topo, n_samples=24)
+            best_fit = None
+            best_axis = None
+            for axis_loc, axis_dir in candidate_axes:
+                for pts in curves:
+                    fit = self._fit_helix_to_points(pts, axis_loc, axis_dir)
+                    if fit is not None:
+                        if best_fit is None or fit['r2'] > best_fit['r2']:
+                            best_fit = fit
+                            best_axis = (axis_loc, axis_dir)
+            if best_fit is not None and best_axis is not None:
+                axis_loc, axis_dir = best_axis
+                t_min, t_max = face_axial_interval(face, axis_loc, axis_dir)
+                r_min, r_max = face_radial_interval(face, axis_loc, axis_dir)
+                helical_hits.append({
+                    'face_idx': f_idx,
+                    'loc': axis_loc,
+                    'dir': axis_dir,
+                    'pitch': best_fit['pitch'],
+                    'r_min': min(r_min, best_fit['r_min']),
+                    'r_max': max(r_max, best_fit['r_max']),
+                    't_min': min(t_min, best_fit['t_min']),
+                    't_max': max(t_max, best_fit['t_max']),
+                })
+
+        # Cluster helical faces sharing a coaxial axis and axial proximity (<= 3.0 * P)
+        n_h = len(helical_hits)
+        if n_h > 0:
+            parent = list(range(n_h))
+
+            def find(x):
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]
+                    x = parent[x]
+                return x
+
+            def union(a, b):
+                ra, rb = find(a), find(b)
+                if ra != rb:
+                    parent[rb] = ra
+
+            for i in range(n_h):
+                hi = helical_hits[i]
+                for j in range(i + 1, n_h):
+                    hj = helical_hits[j]
+                    if not are_axes_coaxial(hi['loc'], hi['dir'], hj['loc'], hj['dir']):
+                        continue
+                    p_ref = max(hi['pitch'], hj['pitch'])
+                    # Project hj onto hi's axis
+                    t_j0, t_j1 = face_axial_interval(topo.face_by_index(hj['face_idx']), hi['loc'], hi['dir'])
+                    gap = max(hi['t_min'], t_j0) - min(hi['t_max'], t_j1)
+                    if gap <= 3.0 * p_ref:
+                        union(i, j)
+
+            clusters: Dict[int, List[Dict[str, Any]]] = {}
+            for i in range(n_h):
+                clusters.setdefault(find(i), []).append(helical_hits[i])
+
+            for grp in clusters.values():
+                axis_loc = grp[0]['loc']
+                axis_dir = grp[0]['dir']
+                pitches = [g['pitch'] for g in grp]
+                pitch = sorted(pitches)[len(pitches) // 2]
+
+                region_fids = {g['face_idx'] for g in grp}
+                r_mins = []
+                r_maxs = []
+                t_mins = []
+                t_maxs = []
+                for fid in region_fids:
+                    f = topo.face_by_index(fid)
+                    r0, r1 = face_radial_interval(f, axis_loc, axis_dir)
+                    t0, t1 = face_axial_interval(f, axis_loc, axis_dir)
+                    r_mins.append(r0); r_maxs.append(r1)
+                    t_mins.append(t0); t_maxs.append(t1)
+                env_r_min, env_r_max = min(r_mins), max(r_maxs)
+                env_t_min, env_t_max = min(t_mins), max(t_maxs)
+
+                # Absorb adjacent unclaimed crest/root/runout faces strictly inside thread envelope
+                queue = list(region_fids)
+                while queue:
+                    cur = queue.pop()
+                    for nb in topo.face_neighbors.get(cur, set()):
+                        if nb in claimed_faces or nb in region_fids:
+                            continue
+                        nface = topo.face_by_index(nb)
+                        if nface is None:
+                            continue
+                        try:
+                            st = BRepAdaptor_Surface(nface).GetType()
+                        except Exception:
+                            continue
+                        if st not in (GeomAbs_BSplineSurface, GeomAbs_Cylinder, GeomAbs_Cone, GeomAbs_Torus, GeomAbs_Plane):
+                            continue
+                        if st == GeomAbs_Plane:
+                            pm = compute_faces_metrics([nface])
+                            if pm['area'] > 5.0:
+                                continue
+                        nt0, nt1 = face_axial_interval(nface, axis_loc, axis_dir)
+                        nr0, nr1 = face_radial_interval(nface, axis_loc, axis_dir)
+                        if (
+                            nt0 >= env_t_min - 0.75 * pitch
+                            and nt1 <= env_t_max + 0.75 * pitch
+                            and nr0 >= env_r_min - 0.75 * pitch
+                            and nr1 <= env_r_max + 0.75 * pitch
+                        ):
+                            region_fids.add(nb)
+                            queue.append(nb)
+                            env_r_min = min(env_r_min, nr0)
+                            env_r_max = max(env_r_max, nr1)
+                            env_t_min = min(env_t_min, nt0)
+                            env_t_max = max(env_t_max, nt1)
+
+                sorted_fids = sorted(region_fids)
+                region_faces = [topo.face_by_index(i) for i in sorted_fids]
+                is_internal = self._vote_thread_internal(sorted_fids, topo, axis_loc, axis_dir)
+                feat_type = AdvancedFeatureType.HOLE_THREADED if is_internal else AdvancedFeatureType.THREAD_EXTERNAL
+                major_dia = round(2.0 * env_r_max, 3)
+                depth = round(max(0.0, env_t_max - env_t_min), 2)
+                pitch_r = round(pitch, 2)
+                thread_spec = self._classify_thread(major_dia, pitch_r)
+                t_mid = 0.5 * (env_t_min + env_t_max)
+                center = (
+                    round(axis_loc[0] + t_mid * axis_dir[0], 3),
+                    round(axis_loc[1] + t_mid * axis_dir[1], 3),
+                    round(axis_loc[2] + t_mid * axis_dir[2], 3),
+                )
+                metrics = compute_faces_metrics(region_faces)
+                notes = (
+                    [f"Internal helical thread {thread_spec} (pitch {pitch_r}mm)", "Requires thread milling or tapping"]
+                    if is_internal
+                    else [f"External helical thread {thread_spec} (pitch {pitch_r}mm)", "Requires single-point thread turning or thread rolling"]
+                )
+                feat = AdvancedMachiningFeature(
+                    feature_id=self.feature_counter,
+                    feature_type=feat_type,
+                    geometry={
+                        'center': center,
+                        'axis': axis_dir,
+                        'detection_method': 'helical_bspline',
+                        'minor_diameter': round(2.0 * env_r_min, 3),
+                        'face_indices': sorted_fids,
+                    },
+                    diameter=major_dia,
+                    depth=depth,
+                    area=round(metrics['area'], 2),
+                    orientation={'x': round(axis_dir[0], 3), 'y': round(axis_dir[1], 3), 'z': round(axis_dir[2], 3)},
+                    accessibility=self._determine_accessibility(gp_Dir(axis_dir[0], axis_dir[1], axis_dir[2])),
+                    thread_pitch=pitch_r,
+                    thread_type=thread_spec,
+                    confidence_score=0.92,
+                    complexity_rating=6,
+                    manufacturing_notes=notes,
+                    surface_finish_required="Standard",
+                    faces=region_faces,
+                )
+                threads.append(feat)
+                self.feature_counter += 1
+                claimed_faces.update(sorted_fids)
+
+        # ---- Detector B: Periodic Revolved Conical V-Grooves ----
+        cone_records: List[Dict[str, Any]] = []
+        for f_idx in range(1, topo.num_faces + 1):
+            if f_idx in claimed_faces:
+                continue
+            face = topo.face_by_index(f_idx)
+            try:
+                ad = BRepAdaptor_Surface(face)
+                if ad.GetType() != GeomAbs_Cone:
+                    continue
+                cone = ad.Cone()
+                semi = float(cone.SemiAngle())
+                full_angle = math.degrees(abs(semi)) * 2.0
+                if not (45.0 <= full_angle <= 135.0):
+                    continue
+                ax = cone.Axis()
+                loc = _to_xyz(ax.Location())
+                dr = canonical_direction(*_to_xyz(ax.Direction()))
+                t0, t1 = face_axial_interval(face, loc, dr)
+                r0, r1 = face_radial_interval(face, loc, dr)
+                cone_records.append({
+                    'face': face,
+                    'face_idx': f_idx,
+                    'loc': loc,
+                    'dir': dr,
+                    'radius': r1,
+                    'r_min': r0,
+                    'r_max': r1,
+                    'semi_angle': semi,
+                    'apex': _to_xyz(cone.Apex()),
+                    'is_internal': is_internal_revolved_face(face, loc, dr),
+                    't_min': t0,
+                    't_max': t1,
+                    't_mid': 0.5 * (t0 + t1),
+                })
+            except Exception:
+                continue
+
+        cone_groups = group_coaxial_faces(cone_records, topo)
+        # Bucket cone groups by coaxial axis
+        axis_buckets: List[Dict[str, Any]] = []
+        for cg in cone_groups:
+            loc = cg[0]['loc']
+            dr = cg[0]['dir']
+            t_vals = [face_axial_interval(r['face'], loc, dr) for r in cg]
+            r_vals = [face_radial_interval(r['face'], loc, dr) for r in cg]
+            entry = {
+                'records': cg,
+                'fids': [r['face_idx'] for r in cg],
+                't_min': min(v[0] for v in t_vals),
+                't_max': max(v[1] for v in t_vals),
+                't_mid': 0.5 * (min(v[0] for v in t_vals) + max(v[1] for v in t_vals)),
+                'r_min': min(v[0] for v in r_vals),
+                'r_max': max(v[1] for v in r_vals),
+                'is_internal': cg[0]['is_internal'],
+            }
+            matched_bucket = None
+            for b in axis_buckets:
+                if b['is_internal'] == entry['is_internal'] and are_axes_coaxial(loc, dr, b['loc'], b['dir']):
+                    matched_bucket = b
+                    break
+            if matched_bucket is None:
+                axis_buckets.append({'loc': loc, 'dir': dr, 'is_internal': entry['is_internal'], 'items': [entry]})
+            else:
+                # Re-project onto bucket axis
+                bl, bd = matched_bucket['loc'], matched_bucket['dir']
+                t_vals = [face_axial_interval(r['face'], bl, bd) for r in cg]
+                entry['t_min'] = min(v[0] for v in t_vals)
+                entry['t_max'] = max(v[1] for v in t_vals)
+                entry['t_mid'] = 0.5 * (entry['t_min'] + entry['t_max'])
+                matched_bucket['items'].append(entry)
+
+        for bucket in axis_buckets:
+            items = sorted(bucket['items'], key=lambda x: x['t_mid'])
+            if len(items) < 4:
+                continue
+            diffs = [items[i + 1]['t_mid'] - items[i]['t_mid'] for i in range(len(items) - 1)]
+            mean_d = sum(diffs) / len(diffs)
+            if mean_d <= 0.05:
+                continue
+            std_d = math.sqrt(sum((d - mean_d) ** 2 for d in diffs) / len(diffs))
+            pitch = mean_d * 2.0 if (0.125 <= mean_d < 0.25) else mean_d
+            # Check if alternating V-groove flanks (each pitch has 2 cones)
+            if 0.25 <= mean_d <= 5.0:
+                pitch = mean_d * 2.0 if std_d / mean_d < 0.10 else mean_d
+            if std_d / mean_d < 0.10 and (0.25 <= pitch <= 10.0):
+                # Merge thread stack + interleaved crest/root faces
+                bl, bd = bucket['loc'], bucket['dir']
+                region_fids = set()
+                for it in items:
+                    region_fids.update(it['fids'])
+                env_r_min = min(it['r_min'] for it in items)
+                env_r_max = max(it['r_max'] for it in items)
+                env_t_min = min(it['t_min'] for it in items)
+                env_t_max = max(it['t_max'] for it in items)
+
+                queue = list(region_fids)
+                while queue:
+                    cur = queue.pop()
+                    for nb in topo.face_neighbors.get(cur, set()):
+                        if nb in claimed_faces or nb in region_fids:
+                            continue
+                        nface = topo.face_by_index(nb)
+                        nt0, nt1 = face_axial_interval(nface, bl, bd)
+                        nr0, nr1 = face_radial_interval(nface, bl, bd)
+                        if (
+                            nt0 >= env_t_min - 0.5 * pitch
+                            and nt1 <= env_t_max + 0.5 * pitch
+                            and nr0 >= env_r_min - 0.5 * pitch
+                            and nr1 <= env_r_max + 0.5 * pitch
+                        ):
+                            region_fids.add(nb)
+                            queue.append(nb)
+
+                sorted_fids = sorted(region_fids)
+                region_faces = [topo.face_by_index(i) for i in sorted_fids]
+                is_internal = bucket['is_internal']
+                feat_type = AdvancedFeatureType.HOLE_THREADED if is_internal else AdvancedFeatureType.THREAD_EXTERNAL
+                major_dia = round(2.0 * env_r_max, 3)
+                depth = round(max(0.0, env_t_max - env_t_min), 2)
+                pitch_r = round(pitch, 2)
+                thread_spec = self._classify_thread(major_dia, pitch_r)
+                t_mid = 0.5 * (env_t_min + env_t_max)
+                center = (
+                    round(bl[0] + t_mid * bd[0], 3),
+                    round(bl[1] + t_mid * bd[1], 3),
+                    round(bl[2] + t_mid * bd[2], 3),
+                )
+                metrics = compute_faces_metrics(region_faces)
+                feat = AdvancedMachiningFeature(
+                    feature_id=self.feature_counter,
+                    feature_type=feat_type,
+                    geometry={
+                        'center': center,
+                        'axis': bd,
+                        'detection_method': 'periodic_cone_vgroove',
+                        'minor_diameter': round(2.0 * env_r_min, 3),
+                        'face_indices': sorted_fids,
+                    },
+                    diameter=major_dia,
+                    depth=depth,
+                    area=round(metrics['area'], 2),
+                    orientation={'x': round(bd[0], 3), 'y': round(bd[1], 3), 'z': round(bd[2], 3)},
+                    accessibility=self._determine_accessibility(gp_Dir(bd[0], bd[1], bd[2])),
+                    thread_pitch=pitch_r,
+                    thread_type=thread_spec,
+                    confidence_score=0.9,
+                    complexity_rating=6,
+                    manufacturing_notes=[f"Modeled V-groove thread {thread_spec} (pitch {pitch_r}mm)"],
+                    surface_finish_required="Standard",
+                    faces=region_faces,
+                )
+                threads.append(feat)
+                self.feature_counter += 1
+                claimed_faces.update(sorted_fids)
+
+        return threads
+
+    def recognize_threaded_holes(self) -> List[AdvancedMachiningFeature]:
+        """Backwards-compatible wrapper for thread recognition."""
+        return self.recognize_threads(self._get_topo(), set())
+
+    def recognize_conical_features(self, topo=None, claimed_faces=None) -> List[AdvancedMachiningFeature]:
+        """
+        Group unclaimed coaxial 180-deg cone faces and classify accurately into:
+        - Countersink Hole (internal, 70-135 deg, shallow or adjacent to internal cylinder)
+        - Tapered Hole (internal, other)
+        - Chamfer (external, 50-135 deg, axial length <= 6.0 mm)
+        - Turned Taper (external, longer or steeper/shallower taper)
+        """
+        from brep_utils import (
+            are_axes_coaxial,
+            canonical_direction,
+            compute_faces_metrics,
+            face_axial_interval,
+            face_radial_interval,
+            group_coaxial_faces,
+            is_internal_revolved_face,
+            _to_xyz,
+        )
+        if topo is None:
+            topo = self._get_topo()
+        if claimed_faces is None:
+            claimed_faces = set()
+
+        cone_records: List[Dict[str, Any]] = []
+        for f_idx in range(1, topo.num_faces + 1):
+            if f_idx in claimed_faces:
+                continue
+            face = topo.face_by_index(f_idx)
+            try:
+                ad = BRepAdaptor_Surface(face)
+                if ad.GetType() != GeomAbs_Cone:
+                    continue
+                cone = ad.Cone()
+                ax = cone.Axis()
+                loc = _to_xyz(ax.Location())
+                dr = canonical_direction(*_to_xyz(ax.Direction()))
+                t0, t1 = face_axial_interval(face, loc, dr)
+                r0, r1 = face_radial_interval(face, loc, dr)
+                cone_records.append({
+                    'face': face,
+                    'face_idx': f_idx,
+                    'loc': loc,
+                    'dir': dr,
+                    'radius': r1,
+                    'semi_angle': float(cone.SemiAngle()),
+                    'apex': _to_xyz(cone.Apex()),
+                    'is_internal': is_internal_revolved_face(face, loc, dr),
+                    't_min': t0,
+                    't_max': t1,
+                })
+            except Exception:
+                continue
+
+        groups = group_coaxial_faces(cone_records, topo, cone_angle_tol_deg=1.5, cone_radius_tol=0.15)
+        features: List[AdvancedMachiningFeature] = []
+
+        for grp in groups:
+            fids = sorted(r['face_idx'] for r in grp)
+            faces = [topo.face_by_index(i) for i in fids]
+            ref_loc = grp[0]['loc']
+            ref_dir = grp[0]['dir']
+            is_internal = grp[0]['is_internal']
+            semi_deg = abs(math.degrees(grp[0]['semi_angle']))
+            full_angle = round(semi_deg * 2.0, 1)
+
+            t_vals = [face_axial_interval(f, ref_loc, ref_dir) for f in faces]
+            r_vals = [face_radial_interval(f, ref_loc, ref_dir) for f in faces]
+            t_min = min(v[0] for v in t_vals)
+            t_max = max(v[1] for v in t_vals)
+            r_min = min(v[0] for v in r_vals)
+            r_max = max(v[1] for v in r_vals)
+            axial_len = round(max(0.0, t_max - t_min), 2)
+            max_dia = round(2.0 * r_max, 3)
+            min_dia = round(2.0 * r_min, 3)
+            t_mid = 0.5 * (t_min + t_max)
+            center = (
+                round(ref_loc[0] + t_mid * ref_dir[0], 3),
+                round(ref_loc[1] + t_mid * ref_dir[1], 3),
+                round(ref_loc[2] + t_mid * ref_dir[2], 3),
+            )
+            metrics = compute_faces_metrics(faces)
+
+            # Check adjacency to coaxial internal cylinder
+            adj_internal_cyl = False
+            if is_internal:
+                for fid in fids:
+                    for nb in topo.face_neighbors.get(fid, set()):
+                        nface = topo.face_by_index(nb)
+                        try:
+                            nad = BRepAdaptor_Surface(nface)
+                            if nad.GetType() == GeomAbs_Cylinder:
+                                nc = nad.Cylinder()
+                                if is_internal_revolved_face(nface, nc.Axis().Location(), nc.Axis().Direction()):
+                                    if are_axes_coaxial(ref_loc, ref_dir, _to_xyz(nc.Axis().Location()), _to_xyz(nc.Axis().Direction())):
+                                        adj_internal_cyl = True
+                                        break
+                        except Exception:
+                            continue
+                    if adj_internal_cyl:
+                        break
+
+            if is_internal:
+                if 70.0 <= full_angle <= 135.0 and (axial_len <= 8.0 or adj_internal_cyl):
+                    feat_type = AdvancedFeatureType.HOLE_COUNTERSINK
+                    notes = [f"Internal countersink Ø{max_dia:.1f}mm at {full_angle:.0f}°"]
+                    complexity = 3
+                else:
+                    feat_type = AdvancedFeatureType.HOLE_TAPERED
+                    notes = [f"Internal tapered bore Ø{min_dia:.1f}–Ø{max_dia:.1f}mm ({full_angle:.1f}° included)"]
+                    complexity = 5
+                feat = AdvancedMachiningFeature(
+                    feature_id=self.feature_counter,
+                    feature_type=feat_type,
+                    geometry={'center': center, 'axis': ref_dir, 'min_diameter': min_dia, 'face_indices': fids},
+                    diameter=max_dia,
+                    depth=axial_len,
+                    area=round(metrics['area'], 2),
+                    orientation={'x': round(ref_dir[0], 3), 'y': round(ref_dir[1], 3), 'z': round(ref_dir[2], 3)},
+                    accessibility=self._determine_accessibility(gp_Dir(ref_dir[0], ref_dir[1], ref_dir[2])),
+                    sink_angle=full_angle,
+                    confidence_score=0.92,
+                    complexity_rating=complexity,
+                    manufacturing_notes=notes,
+                    faces=faces,
+                )
+            else:
+                if 50.0 <= full_angle <= 135.0 and axial_len <= 6.0:
+                    feat_type = AdvancedFeatureType.CHAMFER
+                    chamf_width = round(max(0.0, (max_dia - min_dia) * 0.5), 2)
+                    notes = [f"External chamfer {chamf_width:.2f}mm × {semi_deg:.0f}° (Ø{max_dia:.1f}mm)"]
+                    complexity = 2
+                    feat = AdvancedMachiningFeature(
                         feature_id=self.feature_counter,
-                        feature_type=AdvancedFeatureType.BOSS_CIRCULAR, # Representing a turned segment
-                        geometry={'face': topo_face, 'cylinder': cylinder},
-                        diameter=diameter,
-                        depth=round(length, 2), # Using depth to store length
-                        orientation={'x': round(direction.X(), 3), 'y': round(direction.Y(), 3), 'z': round(direction.Z(), 3)},
-                        confidence_score=0.9,
-                        complexity_rating=4,
-                        manufacturing_notes=["Turned cylindrical segment"],
-                        faces=[topo_face],
+                        feature_type=feat_type,
+                        geometry={'center': center, 'axis': ref_dir, 'min_diameter': min_dia, 'face_indices': fids},
+                        diameter=max_dia,
+                        depth=axial_len,
+                        width=chamf_width,
+                        area=round(metrics['area'], 2),
+                        orientation={'x': round(ref_dir[0], 3), 'y': round(ref_dir[1], 3), 'z': round(ref_dir[2], 3)},
+                        accessibility=self._determine_accessibility(gp_Dir(ref_dir[0], ref_dir[1], ref_dir[2])),
+                        sink_angle=full_angle,
+                        confidence_score=0.92,
+                        complexity_rating=complexity,
+                        manufacturing_notes=notes,
+                        faces=faces,
                     )
-                    turning_features.append(feature)
-                    self.feature_counter += 1
-            explorer.Next()
+                else:
+                    feat_type = AdvancedFeatureType.TURNED_TAPER
+                    notes = [f"External turned taper Ø{min_dia:.1f}–Ø{max_dia:.1f}mm × {axial_len:.1f}mm ({full_angle:.1f}° included)"]
+                    complexity = 4
+                    feat = AdvancedMachiningFeature(
+                        feature_id=self.feature_counter,
+                        feature_type=feat_type,
+                        geometry={'center': center, 'axis': ref_dir, 'min_diameter': min_dia, 'face_indices': fids},
+                        diameter=max_dia,
+                        depth=axial_len,
+                        area=round(metrics['area'], 2),
+                        orientation={'x': round(ref_dir[0], 3), 'y': round(ref_dir[1], 3), 'z': round(ref_dir[2], 3)},
+                        accessibility=self._determine_accessibility(gp_Dir(ref_dir[0], ref_dir[1], ref_dir[2])),
+                        sink_angle=full_angle,
+                        confidence_score=0.92,
+                        complexity_rating=complexity,
+                        manufacturing_notes=notes,
+                        faces=faces,
+                    )
+
+            features.append(feat)
+            self.feature_counter += 1
+            claimed_faces.update(fids)
+
+        return features
+
+    def recognize_countersinks(self) -> List[AdvancedMachiningFeature]:
+        """Backwards-compatible wrapper for internal countersink recognition."""
+        return [
+            f for f in self.recognize_conical_features(self._get_topo(), set())
+            if f.feature_type == AdvancedFeatureType.HOLE_COUNTERSINK
+        ]
+
+    def recognize_fillets_and_torus_grooves(self, topo=None, claimed_faces=None) -> List[AdvancedMachiningFeature]:
+        """Detect genuine torus fillets/O-ring grooves and tangent partial-arc cylinder fillets."""
+        from brep_utils import (
+            canonical_direction,
+            compute_faces_metrics,
+            edge_concavity,
+            face_angular_span_deg,
+            face_axial_interval,
+            group_coaxial_faces,
+            is_internal_revolved_face,
+            _to_xyz,
+        )
+        if topo is None:
+            topo = self._get_topo()
+        if claimed_faces is None:
+            claimed_faces = set()
+
+        features: List[AdvancedMachiningFeature] = []
+
+        # 1. Torus faces (grouped coaxial split halves)
+        torus_records: List[Dict[str, Any]] = []
+        for f_idx in range(1, topo.num_faces + 1):
+            if f_idx in claimed_faces:
+                continue
+            face = topo.face_by_index(f_idx)
+            try:
+                ad = BRepAdaptor_Surface(face)
+                if ad.GetType() != GeomAbs_Torus:
+                    continue
+                torus = ad.Torus()
+                ax = torus.Axis()
+                loc = _to_xyz(ax.Location())
+                dr = canonical_direction(*_to_xyz(ax.Direction()))
+                t0, t1 = face_axial_interval(face, loc, dr)
+                torus_records.append({
+                    'face': face,
+                    'face_idx': f_idx,
+                    'loc': loc,
+                    'dir': dr,
+                    'radius': float(torus.MajorRadius()),
+                    'minor_radius': float(torus.MinorRadius()),
+                    'is_internal': is_internal_revolved_face(face, loc, dr),
+                    't_min': t0,
+                    't_max': t1,
+                })
+            except Exception:
+                continue
+
+        for grp in group_coaxial_faces(torus_records, topo, radius_tol=0.15, axial_gap_tol=0.2):
+            minor_r = sum(r['minor_radius'] for r in grp) / len(grp)
+            major_r = sum(r['radius'] for r in grp) / len(grp)
+            if minor_r >= 10.0:
+                continue
+            fids = sorted(r['face_idx'] for r in grp)
+            faces = [topo.face_by_index(i) for i in fids]
+            fid_set = set(fids)
+            smooth_cnt = 0
+            for fid in fids:
+                f = topo.face_by_index(fid)
+                for nb in topo.face_neighbors.get(fid, set()):
+                    if nb in fid_set:
+                        continue
+                    nf = topo.face_by_index(nb)
+                    if any(edge_concavity(e, f, nf) == 'smooth' for e in topo.shared_edges(fid, nb)):
+                        smooth_cnt += 1
+            metrics = compute_faces_metrics(faces)
+            dr = grp[0]['dir']
+            if smooth_cnt >= 1:
+                feat = AdvancedMachiningFeature(
+                    feature_id=self.feature_counter,
+                    feature_type=AdvancedFeatureType.FILLET,
+                    geometry={'radius': round(minor_r, 3), 'major_radius': round(major_r, 3), 'center': metrics['center'], 'face_indices': fids},
+                    diameter=round(2.0 * minor_r, 3),
+                    area=round(metrics['area'], 2),
+                    orientation={'x': round(dr[0], 3), 'y': round(dr[1], 3), 'z': round(dr[2], 3)},
+                    accessibility=self._determine_accessibility(gp_Dir(dr[0], dr[1], dr[2])),
+                    surface_finish_required='Fine',
+                    confidence_score=0.9,
+                    complexity_rating=3,
+                    manufacturing_notes=[f"Toroidal fillet R{minor_r:.2f}mm (Ø{major_r*2:.1f}mm)"],
+                    faces=faces,
+                )
+            elif minor_r < 5.0:
+                feat = AdvancedMachiningFeature(
+                    feature_id=self.feature_counter,
+                    feature_type=AdvancedFeatureType.GROOVE_CIRCULAR,
+                    geometry={'radius': round(minor_r, 3), 'major_radius': round(major_r, 3), 'center': metrics['center'], 'face_indices': fids},
+                    diameter=round(2.0 * major_r, 3),
+                    width=round(2.0 * minor_r, 3),
+                    depth=round(minor_r, 3),
+                    area=round(metrics['area'], 2),
+                    orientation={'x': round(dr[0], 3), 'y': round(dr[1], 3), 'z': round(dr[2], 3)},
+                    accessibility=self._determine_accessibility(gp_Dir(dr[0], dr[1], dr[2])),
+                    confidence_score=0.88,
+                    complexity_rating=6,
+                    tolerance="Tight",
+                    manufacturing_notes=[f"Circular groove Ø{major_r*2:.1f}mm, {minor_r*2:.2f}mm wide"],
+                    faces=faces,
+                )
+            else:
+                continue
+            features.append(feat)
+            self.feature_counter += 1
+            claimed_faces.update(fids)
+
+        # 2. Small partial-arc cylindrical fillets (group coaxial halves first so full 360-deg bores/shafts are NEVER flagged)
+        cand_cyl_records: List[Dict[str, Any]] = []
+        for f_idx in range(1, topo.num_faces + 1):
+            if f_idx in claimed_faces:
+                continue
+            face = topo.face_by_index(f_idx)
+            try:
+                ad = BRepAdaptor_Surface(face)
+                if ad.GetType() != GeomAbs_Cylinder:
+                    continue
+                cyl = ad.Cylinder()
+                r = float(cyl.Radius())
+                if r >= 12.0:
+                    continue
+                ax = cyl.Axis()
+                loc = _to_xyz(ax.Location())
+                dr = canonical_direction(*_to_xyz(ax.Direction()))
+                t0, t1 = face_axial_interval(face, loc, dr)
+                cand_cyl_records.append({
+                    'face': face,
+                    'face_idx': f_idx,
+                    'loc': loc,
+                    'dir': dr,
+                    'radius': r,
+                    'is_internal': is_internal_revolved_face(face, loc, dr),
+                    't_min': t0,
+                    't_max': t1,
+                })
+            except Exception:
+                continue
+
+        from brep_utils import are_axes_coaxial
+        fillet_cyls: Dict[int, float] = {}
+        for grp in group_coaxial_faces(cand_cyl_records, topo, radius_tol=0.1, axial_gap_tol=0.2):
+            grp_fids = {r['face_idx'] for r in grp}
+            ref_loc = grp[0]['loc']
+            ref_dir = grp[0]['dir']
+            # Sum angular span across coaxial faces; full 360-deg cylinders (even split into 180-deg halves) are NOT fillets
+            total_span = sum(face_angular_span_deg(r['face'], ref_loc, ref_dir) for r in grp)
+            if total_span >= 200.0:
+                continue
+            # Count smooth tangent neighbors that are NOT coaxial with this cylinder (ignore seam edges!)
+            smooth_non_coaxial = 0
+            for r in grp:
+                f_idx = r['face_idx']
+                face = r['face']
+                for nb in topo.face_neighbors.get(f_idx, set()):
+                    if nb in grp_fids:
+                        continue
+                    nf = topo.face_by_index(nb)
+                    try:
+                        nad = BRepAdaptor_Surface(nf)
+                        if nad.GetType() == GeomAbs_Cylinder:
+                            nax = nad.Cylinder().Axis()
+                            if are_axes_coaxial(ref_loc, ref_dir, _to_xyz(nax.Location()), _to_xyz(nax.Direction())):
+                                continue
+                    except Exception:
+                        pass
+                    if any(edge_concavity(e, face, nf) == 'smooth' for e in topo.shared_edges(f_idx, nb)):
+                        smooth_non_coaxial += 1
+            if smooth_non_coaxial >= 2:
+                for r in grp:
+                    fillet_cyls[r['face_idx']] = r['radius']
+
+        visited = set()
+        for start in sorted(fillet_cyls):
+            if start in visited:
+                continue
+            comp = []
+            stack = [start]
+            visited.add(start)
+            base_r = fillet_cyls[start]
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for nb in topo.face_neighbors.get(cur, set()):
+                    if nb in fillet_cyls and nb not in visited and abs(fillet_cyls[nb] - base_r) <= 0.15:
+                        visited.add(nb)
+                        stack.append(nb)
+            comp.sort()
+            faces = [topo.face_by_index(i) for i in comp]
+            metrics = compute_faces_metrics(faces)
+            avg_r = sum(fillet_cyls[i] for i in comp) / len(comp)
+            features.append(AdvancedMachiningFeature(
+                feature_id=self.feature_counter,
+                feature_type=AdvancedFeatureType.FILLET,
+                geometry={'radius': round(avg_r, 3), 'center': metrics['center'], 'face_indices': comp},
+                diameter=round(2.0 * avg_r, 3),
+                area=round(metrics['area'], 2),
+                surface_finish_required='Fine',
+                confidence_score=0.9,
+                complexity_rating=3,
+                manufacturing_notes=[f"Corner blend fillet R{avg_r:.2f}mm ({len(comp)} faces)"],
+                faces=faces,
+            ))
+            self.feature_counter += 1
+            claimed_faces.update(comp)
+
+        return features
+
+    def recognize_holes_and_counterbores(self, topo=None, claimed_faces=None) -> List[AdvancedMachiningFeature]:
+        """
+        Group unclaimed internal cylinders into 360-deg bores, merge axially adjacent
+        coaxial stepped pairs (+ connecting shoulder plane) into Counterbore Holes,
+        and classify remaining holes as Blind vs Through via actual end-cap geometry.
+        """
+        from brep_utils import (
+            are_axes_coaxial,
+            canonical_direction,
+            compute_faces_metrics,
+            face_axial_interval,
+            face_radial_interval,
+            group_coaxial_faces,
+            _dot,
+            _to_xyz,
+        )
+        if topo is None:
+            topo = self._get_topo()
+        if claimed_faces is None:
+            claimed_faces = set()
+
+        cyl_records: List[Dict[str, Any]] = []
+        for f_idx in range(1, topo.num_faces + 1):
+            if f_idx in claimed_faces:
+                continue
+            face = topo.face_by_index(f_idx)
+            try:
+                ad = BRepAdaptor_Surface(face)
+                if ad.GetType() != GeomAbs_Cylinder:
+                    continue
+                cyl = ad.Cylinder()
+                if not self._is_internal_cylinder(face, cyl):
+                    continue
+                ax = cyl.Axis()
+                loc = _to_xyz(ax.Location())
+                dr = canonical_direction(*_to_xyz(ax.Direction()))
+                t0, t1 = face_axial_interval(face, loc, dr)
+                cyl_records.append({
+                    'face': face,
+                    'face_idx': f_idx,
+                    'loc': loc,
+                    'dir': dr,
+                    'radius': float(cyl.Radius()),
+                    'is_internal': True,
+                    't_min': t0,
+                    't_max': t1,
+                    'cylinder': cyl,
+                })
+            except Exception:
+                continue
+
+        groups = group_coaxial_faces(cyl_records, topo, radius_tol=0.1, axial_gap_tol=0.2)
+        group_infos: List[Dict[str, Any]] = []
+        for grp in groups:
+            ref_loc = grp[0]['loc']
+            ref_dir = grp[0]['dir']
+            t_vals = [face_axial_interval(r['face'], ref_loc, ref_dir) for r in grp]
+            group_infos.append({
+                'records': grp,
+                'fids': {r['face_idx'] for r in grp},
+                'loc': ref_loc,
+                'dir': ref_dir,
+                'radius': sum(r['radius'] for r in grp) / len(grp),
+                't_min': min(v[0] for v in t_vals),
+                't_max': max(v[1] for v in t_vals),
+            })
+
+        # Pair axially adjacent coaxial holes with different radii into counterbores
+        used_groups = set()
+        features: List[AdvancedMachiningFeature] = []
+
+        for i in range(len(group_infos)):
+            if i in used_groups:
+                continue
+            gi = group_infos[i]
+            best_j = None
+            best_shoulder: List[int] = []
+            for j in range(i + 1, len(group_infos)):
+                if j in used_groups:
+                    continue
+                gj = group_infos[j]
+                if not are_axes_coaxial(gi['loc'], gi['dir'], gj['loc'], gj['dir']):
+                    continue
+                if abs(gi['radius'] - gj['radius']) <= 0.5:
+                    continue
+                # Re-project gj onto gi's axis
+                t_j_vals = [face_axial_interval(r['face'], gi['loc'], gi['dir']) for r in gj['records']]
+                jt0 = min(v[0] for v in t_j_vals)
+                jt1 = max(v[1] for v in t_j_vals)
+                gap = max(gi['t_min'], jt0) - min(gi['t_max'], jt1)
+
+                shoulder_fids: List[int] = []
+                # Find any unclaimed annular planar shoulder connecting gi and gj
+                nbrs_i = set()
+                for fid in gi['fids']:
+                    nbrs_i.update(topo.face_neighbors.get(fid, set()))
+                nbrs_j = set()
+                for fid in gj['fids']:
+                    nbrs_j.update(topo.face_neighbors.get(fid, set()))
+                shared_nbrs = (nbrs_i & nbrs_j) - claimed_faces - gi['fids'] - gj['fids']
+                r_small = min(gi['radius'], gj['radius'])
+                r_large = max(gi['radius'], gj['radius'])
+                for sn in shared_nbrs:
+                    sn_face = topo.face_by_index(sn)
+                    try:
+                        sad = BRepAdaptor_Surface(sn_face)
+                        if sad.GetType() == GeomAbs_Plane:
+                            p_dir = canonical_direction(*_to_xyz(sad.Plane().Axis().Direction()))
+                            if abs(_dot(p_dir, gi['dir'])) > 0.95:
+                                sr0, sr1 = face_radial_interval(sn_face, gi['loc'], gi['dir'])
+                                if sr0 <= r_small + 0.5 and sr1 >= r_large - 0.5 and sr1 <= r_large + 1.5:
+                                    shoulder_fids.append(sn)
+                    except Exception:
+                        continue
+
+                if gap <= 0.5 or shoulder_fids:
+                    best_j = j
+                    best_shoulder = shoulder_fids
+                    break
+
+            if best_j is not None:
+                gj = group_infos[best_j]
+                used_groups.add(i)
+                used_groups.add(best_j)
+                all_fids = sorted(gi['fids'] | gj['fids'] | set(best_shoulder))
+                all_faces = [topo.face_by_index(k) for k in all_fids]
+                larger_g = gi if gi['radius'] > gj['radius'] else gj
+                smaller_g = gj if gi['radius'] > gj['radius'] else gi
+                ref_loc = gi['loc']
+                ref_dir = gi['dir']
+                t_all = [face_axial_interval(f, ref_loc, ref_dir) for f in all_faces]
+                t_min = min(v[0] for v in t_all)
+                t_max = max(v[1] for v in t_all)
+                t_mid = 0.5 * (t_min + t_max)
+                center = (
+                    round(ref_loc[0] + t_mid * ref_dir[0], 3),
+                    round(ref_loc[1] + t_mid * ref_dir[1], 3),
+                    round(ref_loc[2] + t_mid * ref_dir[2], 3),
+                )
+                metrics = compute_faces_metrics(all_faces)
+                feat = AdvancedMachiningFeature(
+                    feature_id=self.feature_counter,
+                    feature_type=AdvancedFeatureType.HOLE_COUNTERBORE,
+                    geometry={'center': center, 'axis': ref_dir, 'face_indices': all_fids},
+                    diameter=round(2.0 * smaller_g['radius'], 3),
+                    depth=round(max(0.0, t_max - t_min), 2),
+                    shoulder_diameter=round(2.0 * larger_g['radius'], 3),
+                    shoulder_depth=round(max(0.0, larger_g['t_max'] - larger_g['t_min']), 2),
+                    area=round(metrics['area'], 2),
+                    orientation={'x': round(ref_dir[0], 3), 'y': round(ref_dir[1], 3), 'z': round(ref_dir[2], 3)},
+                    accessibility=self._determine_accessibility(gp_Dir(ref_dir[0], ref_dir[1], ref_dir[2])),
+                    confidence_score=0.92,
+                    complexity_rating=4,
+                    manufacturing_notes=["Two-step counterbore drilling/boring operation required"],
+                    faces=all_faces,
+                )
+                features.append(feat)
+                self.feature_counter += 1
+                claimed_faces.update(all_fids)
+
+        # Remaining single internal cylinder groups -> Blind or Through Hole
+        for i, gi in enumerate(group_infos):
+            if i in used_groups:
+                continue
+            all_fids = sorted(gi['fids'])
+            all_faces = [topo.face_by_index(k) for k in all_fids]
+            ref_loc = gi['loc']
+            ref_dir = gi['dir']
+            t_min, t_max = gi['t_min'], gi['t_max']
+            depth = round(max(0.0, t_max - t_min), 2)
+            t_mid = 0.5 * (t_min + t_max)
+            center = (
+                round(ref_loc[0] + t_mid * ref_dir[0], 3),
+                round(ref_loc[1] + t_mid * ref_dir[1], 3),
+                round(ref_loc[2] + t_mid * ref_dir[2], 3),
+            )
+            metrics = compute_faces_metrics(all_faces)
+            is_blind = self._is_hole_capped(gi['records'], topo)
+            hole_type = FeatureType.HOLE_BLIND if is_blind else FeatureType.HOLE_THROUGH
+            feat = AdvancedMachiningFeature(
+                feature_id=self.feature_counter,
+                feature_type=hole_type,
+                geometry={'center': center, 'axis': ref_dir, 'face_indices': all_fids},
+                diameter=round(2.0 * gi['radius'], 3),
+                depth=depth,
+                area=round(metrics['area'], 2),
+                orientation={'x': round(ref_dir[0], 3), 'y': round(ref_dir[1], 3), 'z': round(ref_dir[2], 3)},
+                accessibility=self._determine_accessibility(gp_Dir(ref_dir[0], ref_dir[1], ref_dir[2])),
+                confidence_score=0.95,
+                complexity_rating=3,
+                faces=all_faces,
+            )
+            features.append(feat)
+            self.feature_counter += 1
+            claimed_faces.update(all_fids)
+
+        return features
+
+    def recognize_counterbores(self) -> List[AdvancedMachiningFeature]:
+        """Backwards-compatible wrapper for counterbore recognition."""
+        return [
+            f for f in self.recognize_holes_and_counterbores(self._get_topo(), set())
+            if f.feature_type == AdvancedFeatureType.HOLE_COUNTERBORE
+        ]
+
+    def recognize_turning_features(self, topo=None, claimed_faces=None) -> List[AdvancedMachiningFeature]:
+        """
+        Group unclaimed external cylindrical faces (merging 180-deg halves) and classify as:
+        - Circular Groove (O-Ring) when both axial ends are bounded by larger walls and length < 0.6 * diameter
+        - Circular Boss (turned cylindrical segment) otherwise
+        """
+        from brep_utils import (
+            canonical_direction,
+            compute_faces_metrics,
+            face_axial_interval,
+            face_radial_interval,
+            group_coaxial_faces,
+            _dot,
+            _to_xyz,
+        )
+        if not self.shape:
+            return []
+        if topo is None:
+            topo = self._get_topo()
+        if claimed_faces is None:
+            claimed_faces = set()
+
+        ext_records: List[Dict[str, Any]] = []
+        for f_idx in range(1, topo.num_faces + 1):
+            if f_idx in claimed_faces:
+                continue
+            face = topo.face_by_index(f_idx)
+            try:
+                ad = BRepAdaptor_Surface(face)
+                if ad.GetType() != GeomAbs_Cylinder:
+                    continue
+                cyl = ad.Cylinder()
+                if self._is_internal_cylinder(face, cyl):
+                    continue
+                ax = cyl.Axis()
+                loc = _to_xyz(ax.Location())
+                dr = canonical_direction(*_to_xyz(ax.Direction()))
+                t0, t1 = face_axial_interval(face, loc, dr)
+                ext_records.append({
+                    'face': face,
+                    'face_idx': f_idx,
+                    'loc': loc,
+                    'dir': dr,
+                    'radius': float(cyl.Radius()),
+                    'is_internal': False,
+                    't_min': t0,
+                    't_max': t1,
+                })
+            except Exception:
+                continue
+
+        groups = group_coaxial_faces(ext_records, topo, radius_tol=0.1, axial_gap_tol=0.2)
+        turning_features: List[AdvancedMachiningFeature] = []
+
+        for grp in groups:
+            fids = sorted(r['face_idx'] for r in grp)
+            fid_set = set(fids)
+            faces = [topo.face_by_index(i) for i in fids]
+            ref_loc = grp[0]['loc']
+            ref_dir = grp[0]['dir']
+            radius = sum(r['radius'] for r in grp) / len(grp)
+            diameter = round(2.0 * radius, 3)
+
+            t_vals = [face_axial_interval(f, ref_loc, ref_dir) for f in faces]
+            t_min = min(v[0] for v in t_vals)
+            t_max = max(v[1] for v in t_vals)
+            length = round(max(0.0, t_max - t_min), 2)
+            t_mid = 0.5 * (t_min + t_max)
+            center = (
+                round(ref_loc[0] + t_mid * ref_dir[0], 3),
+                round(ref_loc[1] + t_mid * ref_dir[1], 3),
+                round(ref_loc[2] + t_mid * ref_dir[2], 3),
+            )
+            metrics = compute_faces_metrics(faces)
+
+            # Check whether BOTH axial ends are bounded by larger-radius planar/conical walls -> groove
+            has_low_wall = False
+            has_high_wall = False
+            max_wall_r = radius
+            for fid in fids:
+                for nb in topo.face_neighbors.get(fid, set()):
+                    if nb in fid_set:
+                        continue
+                    nf = topo.face_by_index(nb)
+                    try:
+                        nad = BRepAdaptor_Surface(nf)
+                        nt = nad.GetType()
+                        if nt not in (GeomAbs_Plane, GeomAbs_Cone):
+                            continue
+                        if nt == GeomAbs_Plane:
+                            p_dir = canonical_direction(*_to_xyz(nad.Plane().Axis().Direction()))
+                            if abs(_dot(p_dir, ref_dir)) < 0.8:
+                                continue
+                        nt0, nt1 = face_axial_interval(nf, ref_loc, ref_dir)
+                        nr0, nr1 = face_radial_interval(nf, ref_loc, ref_dir)
+                        if nr1 > radius + 0.5:
+                            nt_mid = 0.5 * (nt0 + nt1)
+                            if nt_mid <= t_min + 0.6:
+                                has_low_wall = True
+                                max_wall_r = max(max_wall_r, nr1)
+                            elif nt_mid >= t_max - 0.6:
+                                has_high_wall = True
+                                max_wall_r = max(max_wall_r, nr1)
+                    except Exception:
+                        continue
+
+            if has_low_wall and has_high_wall and length < diameter * 0.6:
+                groove_depth = round(max(0.0, max_wall_r - radius), 2)
+                feat = AdvancedMachiningFeature(
+                    feature_id=self.feature_counter,
+                    feature_type=AdvancedFeatureType.GROOVE_CIRCULAR,
+                    geometry={'center': center, 'axis': ref_dir, 'face_indices': fids},
+                    diameter=diameter,
+                    width=length,
+                    depth=groove_depth,
+                    area=round(metrics['area'], 2),
+                    orientation={'x': round(ref_dir[0], 3), 'y': round(ref_dir[1], 3), 'z': round(ref_dir[2], 3)},
+                    accessibility=self._determine_accessibility(gp_Dir(ref_dir[0], ref_dir[1], ref_dir[2])),
+                    confidence_score=0.9,
+                    complexity_rating=5,
+                    manufacturing_notes=[f"External groove Ø{diameter:.1f}mm × {length:.1f}mm wide (depth {groove_depth:.1f}mm)"],
+                    faces=faces,
+                )
+            else:
+                feat = AdvancedMachiningFeature(
+                    feature_id=self.feature_counter,
+                    feature_type=AdvancedFeatureType.BOSS_CIRCULAR,
+                    geometry={'center': center, 'axis': ref_dir, 'face_indices': fids},
+                    diameter=diameter,
+                    depth=length,
+                    area=round(metrics['area'], 2),
+                    orientation={'x': round(ref_dir[0], 3), 'y': round(ref_dir[1], 3), 'z': round(ref_dir[2], 3)},
+                    accessibility=self._determine_accessibility(gp_Dir(ref_dir[0], ref_dir[1], ref_dir[2])),
+                    confidence_score=0.92,
+                    complexity_rating=3,
+                    manufacturing_notes=[f"Turned cylindrical segment Ø{diameter:.1f}mm × {length:.1f}mm"],
+                    faces=faces,
+                )
+
+            turning_features.append(feat)
+            self.feature_counter += 1
+            claimed_faces.update(fids)
+
         return turning_features
+
+    def recognize_planar_features(self, topo=None, claimed_faces=None) -> List[AdvancedMachiningFeature]:
+        """
+        Group adjacent coplanar unclaimed planar faces and classify accurately using
+        edge concavity & neighbor geometry:
+        - Chamfer (narrow bevel meeting two neighbors at convex 25-65 deg)
+        - Pocket (closed concave perimeter >= 0.75, interior to part bbox)
+        - Keyway (open slot/drive cut with concave walls adjacent to external cylinder)
+        - Slot (open slot with 2+ concave opposite/parallel walls)
+        - Planar Face (annular shoulders, end caps, flat datum faces)
+        """
+        from brep_utils import (
+            canonical_direction,
+            compute_faces_metrics,
+            edge_concavity,
+            face_axial_interval,
+            face_normal_at,
+            _dot,
+            _to_xyz,
+        )
+        if topo is None:
+            topo = self._get_topo()
+        if claimed_faces is None:
+            claimed_faces = set()
+
+        plane_info: Dict[int, Dict[str, Any]] = {}
+        for f_idx in range(1, topo.num_faces + 1):
+            if f_idx in claimed_faces:
+                continue
+            face = topo.face_by_index(f_idx)
+            try:
+                ad = BRepAdaptor_Surface(face)
+                if ad.GetType() != GeomAbs_Plane:
+                    continue
+                plane = ad.Plane()
+                loc = _to_xyz(plane.Location())
+                raw_n = plane.Axis().Direction()
+                n_canon = canonical_direction(raw_n.X(), raw_n.Y(), raw_n.Z())
+                offset = _dot(loc, n_canon)
+                plane_info[f_idx] = {
+                    'face': face,
+                    'plane': plane,
+                    'loc': loc,
+                    'n_canon': n_canon,
+                    'offset': offset,
+                }
+            except Exception:
+                continue
+
+        # Group adjacent coplanar faces
+        visited = set()
+        groups: List[List[int]] = []
+        for start in sorted(plane_info):
+            if start in visited:
+                continue
+            comp = []
+            stack = [start]
+            visited.add(start)
+            base_n = plane_info[start]['n_canon']
+            base_off = plane_info[start]['offset']
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for nb in topo.face_neighbors.get(cur, set()):
+                    if nb in plane_info and nb not in visited:
+                        ni = plane_info[nb]
+                        if abs(_dot(base_n, ni['n_canon'])) > 0.995 and abs(base_off - ni['offset']) <= 0.05:
+                            visited.add(nb)
+                            stack.append(nb)
+            groups.append(sorted(comp))
+
+        part_bbox = topo.part_bbox
+        features: List[AdvancedMachiningFeature] = []
+        slot_records: List[Dict[str, Any]] = []
+
+        for fids in groups:
+            fid_set = set(fids)
+            faces = [topo.face_by_index(i) for i in fids]
+            metrics = compute_faces_metrics(faces)
+            area = metrics['area']
+            bbox = metrics['bbox']
+            center = metrics['center']
+            base = plane_info[fids[0]]
+            n_dir = base['n_canon']
+            loc = base['loc']
+
+            # In-plane extents from bbox
+            dx = bbox[3] - bbox[0]
+            dy = bbox[4] - bbox[1]
+            dz = bbox[5] - bbox[2]
+            dims = sorted([dx, dy, dz], reverse=True)
+            length = round(dims[0], 2)
+            width = round(dims[1], 2)
+            aspect_ratio = length / (width + 0.001)
+
+            # Determine outward normal of group for extreme-boundary check
+            out_n = n_dir
+            try:
+                u0, u1, v0, v1 = breptools_UVBounds(faces[0])
+                fn_res = face_normal_at(faces[0], 0.5 * (u0 + u1), 0.5 * (v0 + v1))
+                if fn_res is not None:
+                    out_n = fn_res[1]
+            except Exception:
+                pass
+
+            # Check if group lies on outer part boundary along its normal
+            on_extreme = False
+            for axis_i in range(3):
+                if abs(out_n[axis_i]) > 0.95:
+                    coord = center[axis_i]
+                    if out_n[axis_i] > 0 and abs(coord - part_bbox[axis_i + 3]) < 0.2:
+                        on_extreme = True
+                    elif out_n[axis_i] < 0 and abs(coord - part_bbox[axis_i]) < 0.2:
+                        on_extreme = True
+
+            # Inspect shared edges with external neighbors
+            total_edges = 0
+            concave_edges = 0
+            convex_bevel_angles: List[float] = []
+            concave_wall_normals: List[Tuple[float, float, float]] = []
+            concave_wall_heights: List[float] = []
+            adj_ext_cyl = False
+            adj_ext_cyl_perp_to_axis = False
+
+            for fid in fids:
+                f = topo.face_by_index(fid)
+                for nb in topo.face_neighbors.get(fid, set()):
+                    if nb in fid_set:
+                        continue
+                    nf = topo.face_by_index(nb)
+                    try:
+                        nad = BRepAdaptor_Surface(nf)
+                        nt = nad.GetType()
+                        if nt == GeomAbs_Cylinder and not self._is_internal_cylinder(nf, nad.Cylinder()):
+                            adj_ext_cyl = True
+                            c_dir = canonical_direction(*_to_xyz(nad.Cylinder().Axis().Direction()))
+                            if abs(_dot(n_dir, c_dir)) < 0.3:
+                                adj_ext_cyl_perp_to_axis = True
+                    except Exception:
+                        nad = None
+                        nt = None
+                    for edge in topo.shared_edges(fid, nb):
+                        total_edges += 1
+                        conc = edge_concavity(edge, f, nf)
+                        if conc == 'concave':
+                            concave_edges += 1
+                            t0, t1 = face_axial_interval(nf, loc, out_n)
+                            concave_wall_heights.append(abs(t1 - t0))
+                            if nt == GeomAbs_Plane:
+                                wn = canonical_direction(*_to_xyz(nad.Plane().Axis().Direction()))
+                                concave_wall_normals.append(wn)
+                        elif conc == 'convex' and nt == GeomAbs_Plane:
+                            wn = canonical_direction(*_to_xyz(nad.Plane().Axis().Direction()))
+                            ang = math.degrees(math.acos(max(-1.0, min(1.0, abs(_dot(out_n, wn))))))
+                            if 25.0 <= ang <= 65.0:
+                                convex_bevel_angles.append(ang)
+
+            concave_ratio = (concave_edges / total_edges) if total_edges > 0 else 0.0
+            real_depth = round(max(concave_wall_heights), 2) if concave_wall_heights else 0.0
+
+            # Classify
+            is_bevel_chamfer = (width <= 6.0 and aspect_ratio > 2.5 and len(convex_bevel_angles) >= 2 and concave_edges == 0)
+            has_opposite_concave_walls = False
+            for i in range(len(concave_wall_normals)):
+                for j in range(i + 1, len(concave_wall_normals)):
+                    if abs(_dot(concave_wall_normals[i], concave_wall_normals[j])) > 0.95:
+                        has_opposite_concave_walls = True
+                        break
+                if has_opposite_concave_walls:
+                    break
+
+            if is_bevel_chamfer:
+                feat_type = AdvancedFeatureType.CHAMFER
+                notes = [f"Planar bevel chamfer {width:.2f}mm × {length:.1f}mm"]
+                complexity = 2
+            elif concave_ratio >= 0.75 and not on_extreme and 2.0 <= area < 5000:
+                if aspect_ratio < 1.4:
+                    feat_type = AdvancedFeatureType.POCKET_CIRCULAR
+                elif aspect_ratio > 3.0:
+                    feat_type = AdvancedFeatureType.SLOT
+                else:
+                    feat_type = AdvancedFeatureType.POCKET_RECTANGULAR
+                notes = [f"Concave-walled {feat_type.value} (depth {real_depth:.1f}mm)"]
+                complexity = 4
+            elif concave_edges >= 2 and not on_extreme and 2.0 <= area < 5000 and (adj_ext_cyl_perp_to_axis or (has_opposite_concave_walls and not adj_ext_cyl)):
+                if adj_ext_cyl_perp_to_axis:
+                    feat_type = AdvancedFeatureType.KEYWAY
+                    notes = [f"Drive slot / keyway {width:.1f} × {length:.1f}mm (depth {real_depth:.1f}mm)"]
+                    complexity = 5
+                else:
+                    feat_type = AdvancedFeatureType.SLOT
+                    notes = [f"Open slot {width:.1f} × {length:.1f}mm (depth {real_depth:.1f}mm)"]
+                    complexity = 4
+            else:
+                feat_type = AdvancedFeatureType.FACE_PLANAR
+                notes = [f"Planar face / shoulder ({area:.1f} mm²)"]
+                complexity = 2
+
+            feat = AdvancedMachiningFeature(
+                feature_id=self.feature_counter,
+                feature_type=feat_type,
+                geometry={'plane': base['plane'], 'normal': n_dir, 'center': center, 'face_indices': fids},
+                width=width,
+                length=length,
+                depth=real_depth,
+                area=round(area, 2),
+                orientation={'x': round(n_dir[0], 3), 'y': round(n_dir[1], 3), 'z': round(n_dir[2], 3)},
+                accessibility=self._determine_accessibility(gp_Dir(n_dir[0], n_dir[1], n_dir[2])),
+                confidence_score=0.9,
+                complexity_rating=complexity,
+                manufacturing_notes=notes,
+                faces=faces,
+            )
+            features.append(feat)
+            if feat_type == AdvancedFeatureType.SLOT:
+                slot_records.append({'feat': feat, 'center': center, 'normal': n_dir, 'fids': fids})
+            self.feature_counter += 1
+            claimed_faces.update(fids)
+
+        # Detect T-Slots ONLY from spatially stacked SLOT pairs
+        merged_slots = set()
+        for i in range(len(slot_records)):
+            if i in merged_slots:
+                continue
+            si = slot_records[i]
+            for j in range(i + 1, len(slot_records)):
+                if j in merged_slots:
+                    continue
+                sj = slot_records[j]
+                if abs(_dot(si['normal'], sj['normal'])) < 0.95:
+                    continue
+                dx = sj['center'][0] - si['center'][0]
+                dy = sj['center'][1] - si['center'][1]
+                dz = sj['center'][2] - si['center'][2]
+                axial_sep = abs(dx * si['normal'][0] + dy * si['normal'][1] + dz * si['normal'][2])
+                if axial_sep < 0.5 or axial_sep >= 20.0:
+                    continue
+                dist2 = dx * dx + dy * dy + dz * dz
+                in_plane = math.sqrt(max(0.0, dist2 - axial_sep * axial_sep))
+                if in_plane > 2.0:
+                    continue
+                w1, w2 = si['feat'].width, sj['feat'].width
+                if w1 > 0 and w2 > 0:
+                    ratio = max(w1, w2) / min(w1, w2)
+                    if 1.3 <= ratio <= 3.5:
+                        combined_faces = list(si['feat'].faces) + list(sj['feat'].faces)
+                        combined_fids = sorted(set(si['fids']) | set(sj['fids']))
+                        metrics = compute_faces_metrics(combined_faces)
+                        tslot = AdvancedMachiningFeature(
+                            feature_id=self.feature_counter,
+                            feature_type=AdvancedFeatureType.T_SLOT,
+                            geometry={'center': metrics['center'], 'normal': si['normal'], 'face_indices': combined_fids},
+                            width=min(w1, w2),
+                            slot_width=min(w1, w2),
+                            head_width=max(w1, w2),
+                            length=max(si['feat'].length, sj['feat'].length),
+                            slot_depth=round(axial_sep, 2),
+                            depth=round(axial_sep, 2),
+                            area=round(metrics['area'], 2),
+                            orientation=si['feat'].orientation,
+                            accessibility=si['feat'].accessibility,
+                            confidence_score=0.85,
+                            complexity_rating=7,
+                            manufacturing_notes=["T-slot requires special T-slot cutter"],
+                            faces=combined_faces,
+                        )
+                        features.append(tslot)
+                        self.feature_counter += 1
+                        merged_slots.add(i)
+                        merged_slots.add(j)
+                        break
+
+        if merged_slots:
+            drop_ids = {slot_records[k]['feat'].feature_id for k in merged_slots}
+            features = [f for f in features if f.feature_id not in drop_ids]
+
+        return features
+
+    def recognize_bosses(self) -> List[AdvancedMachiningFeature]:
+        """Legacy helper retained for compatibility; not called in main pipeline."""
+        return []
+
+    def recognize_t_slots(self) -> List[AdvancedMachiningFeature]:
+        """Legacy helper retained for compatibility; T-slots are detected in recognize_planar_features."""
+        return []
+
+    # Helper methods
+
+    def _looks_like_thread(self, edge) -> bool:
+        """Helical detection is performed in recognize_threads()."""
+        return False
+
+    def _estimate_thread_diameter(self, edge) -> float:
+        return 0.0
+
+    def _estimate_thread_depth(self, edge) -> float:
+        return 0.0
+
+    def _estimate_thread_pitch(self, edge) -> float:
+        return 0.0
+
+    def _classify_thread(self, diameter: float, pitch: float) -> str:
+        """Classify ISO metric thread spec (M2 through M64) based on major diameter and pitch."""
+        thread_specs = [
+            (2.0, 0.4), (2.5, 0.45), (3.0, 0.5), (4.0, 0.7), (5.0, 0.8),
+            (6.0, 1.0), (8.0, 1.25), (8.0, 1.0), (10.0, 1.5), (10.0, 1.25), (10.0, 1.0),
+            (12.0, 1.75), (12.0, 1.5), (12.0, 1.25), (14.0, 2.0), (14.0, 1.5),
+            (16.0, 2.0), (16.0, 1.5), (18.0, 2.5), (18.0, 1.5),
+            (20.0, 2.5), (20.0, 1.5), (22.0, 2.5), (24.0, 3.0), (24.0, 2.0),
+            (27.0, 3.0), (30.0, 3.5), (30.0, 2.0), (33.0, 3.5),
+            (36.0, 4.0), (39.0, 4.0), (42.0, 4.5), (45.0, 4.5),
+            (48.0, 5.0), (52.0, 5.0), (56.0, 5.5), (60.0, 5.5), (64.0, 6.0),
+        ]
+        best_match = None
+        best_err = float('inf')
+        for d, p in thread_specs:
+            d_err = abs(diameter - d)
+            p_err = abs(pitch - p)
+            if d_err <= max(0.8, d * 0.04) and p_err <= max(0.25, p * 0.18):
+                err = d_err + p_err * 2.0
+                if err < best_err:
+                    best_err = err
+                    best_match = f"M{int(d) if d.is_integer() else d}x{p}"
+        if best_match:
+            return best_match
+        return f"M{diameter:.1f}x{pitch:.2f}"
+
+    def _are_coaxial(self, cyl1, cyl2) -> bool:
+        """Check if two cylinders are coaxial (parallel AND collinear within 0.25mm)."""
+        from brep_utils import are_axes_coaxial
+        a1 = cyl1.Axis()
+        a2 = cyl2.Axis()
+        return are_axes_coaxial(a1.Location(), a1.Direction(), a2.Location(), a2.Direction())
+
+    def _forms_t_slot_pattern(self, pocket1, pocket2) -> bool:
+        return False
 
     def recognize_all_advanced_features(self) -> List[AdvancedMachiningFeature]:
         """
-        Run complete advanced feature recognition with consolidation
+        Run complete advanced feature recognition with strict face ownership.
+        Every B-Rep face belongs to at most ONE primary feature.
         """
         if not self.shape:
             if not self.load_file():
                 raise ValueError("Could not load CAD file")
-        
+
         # Run geometry analysis first
         self.geometry_analyzer = GeometryAnalyzer(self.shape)
         overall_analysis = self.geometry_analyzer.analyze_complete()
-        
+
         print(f"Geometry Analysis:")
         print(f"  Undercuts: {'Yes' if overall_analysis.has_undercuts else 'No'}")
         print(f"  Thin walls: {'Yes' if overall_analysis.has_thin_walls else 'No'}")
         print(f"  Accessibility score: {overall_analysis.accessibility_score:.2f}")
         print(f"  Complexity score: {overall_analysis.complexity_score:.1f}/10")
-        
-        # Recognize all feature types
-        advanced_features = []
-        
-        # Advanced features (higher priority)
-        print("Recognizing advanced features...")
-        turning = self.recognize_turning_features()
-        threaded = self.recognize_threaded_holes()
-        cbore = self.recognize_counterbores()
-        csink = self.recognize_countersinks()
-        bosses = self.recognize_bosses()
-        tslots = self.recognize_t_slots()
-        
-        advanced_features.extend(turning)
-        advanced_features.extend(threaded)
-        advanced_features.extend(cbore)
-        advanced_features.extend(csink)
-        advanced_features.extend(bosses)
-        advanced_features.extend(tslots)
-        
-        # Track which geometry (edges/faces) is already "used" by advanced features
-        used_geometry_ids = set()
-        for af in advanced_features:
-            for geom_key, geom_obj in af.geometry.items():
-                if hasattr(geom_obj, 'HashCode'):
-                    used_geometry_ids.add(geom_obj.HashCode(1000000))
-        
-        # Basic features (from parent class)
-        print("\nRecognizing basic features...")
-        basic_features = super().recognize_all_features()
-        
-        # Consolidation logic: only add basic features if their geometry isn't part of an advanced feature
-        consolidated_features = []
-        for bf in basic_features:
-            is_redundant = False
-            # Check if this basic feature's geometry was already handled
-            for geom_key, geom_obj in bf.geometry.items():
-                if hasattr(geom_obj, 'HashCode'):
-                    if geom_obj.HashCode(1000000) in used_geometry_ids:
-                        is_redundant = True
-                        break
-            
-            if not is_redundant:
-                # Convert to advanced feature type while preserving face/edge references
-                af = AdvancedMachiningFeature(
-                    feature_id=bf.feature_id,
-                    feature_type=bf.feature_type,
-                    geometry=bf.geometry,
-                    depth=bf.depth,
-                    diameter=bf.diameter,
-                    width=bf.width,
-                    length=bf.length,
-                    area=bf.area,
-                    volume=bf.volume,
-                    orientation=bf.orientation,
-                    accessibility=bf.accessibility,
-                    surface_finish_required=bf.surface_finish_required,
-                    tolerance=bf.tolerance,
-                    confidence_score=0.95,
-                    complexity_rating=3,
-                    faces=list(bf.faces),
-                    edges=list(bf.edges),
-                )
-                consolidated_features.append(af)
-            else:
-                print(f"  Skipping redundant basic feature: {bf.feature_type.value} (ID {bf.feature_id})")
-        
-        all_features = advanced_features + consolidated_features
+
+        topo = self._get_topo()
+        claimed_faces: set = set()
+        all_features: List[AdvancedMachiningFeature] = []
+
+        # Priority 1: Threads (helical B-splines & periodic conical V-grooves)
+        print("Recognizing threads...")
+        threads = self.recognize_threads(topo, claimed_faces)
+        all_features.extend(threads)
+
+        # Priority 2: Conical features (countersinks, tapered holes, chamfers, turned tapers)
+        print("Recognizing conical features...")
+        cones = self.recognize_conical_features(topo, claimed_faces)
+        all_features.extend(cones)
+
+        # Priority 3: Torus & tangent partial-arc cylinder fillets / O-ring grooves
+        print("Recognizing fillets and torus grooves...")
+        fillets = self.recognize_fillets_and_torus_grooves(topo, claimed_faces)
+        all_features.extend(fillets)
+
+        # Priority 4: Internal cylinders -> counterbores, blind/through holes
+        print("Recognizing holes and counterbores...")
+        holes = self.recognize_holes_and_counterbores(topo, claimed_faces)
+        all_features.extend(holes)
+
+        # Priority 5: External cylinders -> turned bosses & circular grooves
+        print("Recognizing turning features...")
+        turning = self.recognize_turning_features(topo, claimed_faces)
+        all_features.extend(turning)
+
+        # Priority 6: Planar faces -> chamfers, pockets, keyways, slots, T-slots, planar faces
+        print("Recognizing planar features...")
+        planars = self.recognize_planar_features(topo, claimed_faces)
+        all_features.extend(planars)
+
+        # Priority 7: Remaining unclaimed contoured/freeform surfaces grouped by connectivity
+        print("Recognizing remaining contoured surfaces...")
+        raw_surfaces = self.recognize_contoured_surfaces(topo, claimed_faces)
+        for bf in raw_surfaces:
+            af = AdvancedMachiningFeature(
+                feature_id=bf.feature_id,
+                feature_type=bf.feature_type,
+                geometry=bf.geometry,
+                depth=bf.depth,
+                diameter=bf.diameter,
+                width=bf.width,
+                length=bf.length,
+                area=bf.area,
+                volume=bf.volume,
+                orientation=bf.orientation,
+                accessibility=bf.accessibility,
+                surface_finish_required=bf.surface_finish_required,
+                tolerance=bf.tolerance,
+                confidence_score=0.9,
+                complexity_rating=5,
+                faces=list(bf.faces),
+                edges=list(bf.edges),
+            )
+            all_features.append(af)
+            for f_idx in bf.geometry.get('face_indices', []):
+                claimed_faces.add(f_idx)
 
         # Guarantee unique sequential feature IDs before pattern/operation/mesh mapping
         for new_id, feat in enumerate(all_features):
             feat.feature_id = new_id
-        
+
         # Pattern recognition
         print("\nRecognizing patterns...")
         pattern_recognizer = PatternRecognizer(all_features)
         patterns = pattern_recognizer.recognize_all_patterns()
         self.detected_patterns = patterns
-        
+
         if patterns:
             print(f"Found {len(patterns)} patterns:")
             for i, pattern in enumerate(patterns):
                 print(f"  Pattern {i+1}: {pattern.pattern_type.value} - {pattern.pattern_count} features")
-                # Assign pattern ID to features
                 for feature in all_features:
                     if feature.feature_id in pattern.feature_ids:
                         feature.pattern_id = i
-        
+
         self.features = all_features
         return all_features
 
@@ -1143,135 +2373,229 @@ class AdvancedToolpathGenerator(ToolpathGenerator):
         self.operation_counter += 1
         
         return operations
+    def generate_external_thread_operations(self, ext_thread: AdvancedMachiningFeature) -> List[MachiningOperation]:
+        """Generate single-point thread turning operations using actual recognized thread dimensions."""
+        diameter = ext_thread.diameter or 0.0
+        length = ext_thread.depth or 0.0
+        pitch = ext_thread.thread_pitch or 1.0
+        spec = ext_thread.thread_type or f"M{diameter:.1f}x{pitch:.2f}"
+        op = MachiningOperation(
+            operation_id=self.operation_counter,
+            operation_name=f"Thread Turning {spec} x {length:.1f}mm",
+            feature=ext_thread,
+            strategy=MachiningStrategy.THREAD_TURNING,
+            tool_type=ToolType.THREADING_TOOL,
+            tool_diameter=round(diameter, 3),
+            cutting_speed=80,
+            feed_rate=pitch,
+            depth_of_cut=round(pitch * 0.6, 3),
+            stepover=0,
+            number_of_passes=max(3, int(round((pitch * 0.6) / 0.15))),
+            estimated_time=round(max(1.0, length / 8.0), 2),
+            setup_required=1,
+            priority=18,
+            spindle_speed=self._calculate_spindle_speed(diameter, 80),
+            coolant="Flood",
+            notes=f"Single-point thread turning for {spec} (pitch={pitch}mm)"
+        )
+        self.operation_counter += 1
+        return [op]
+
+    def generate_groove_operations(self, groove: AdvancedMachiningFeature) -> List[MachiningOperation]:
+        """Generate grooving operation for circular grooves."""
+        diameter = groove.diameter or 0.0
+        width = groove.width or 2.0
+        depth = groove.depth or 1.0
+        op = MachiningOperation(
+            operation_id=self.operation_counter,
+            operation_name=f"Grooving Ø{round(diameter, 2)}mm x {round(width, 2)}mm",
+            feature=groove,
+            strategy=MachiningStrategy.GROOVING,
+            tool_type=ToolType.GROOVING_TOOL,
+            tool_diameter=round(min(max(width, 1.0), 4.0), 3),
+            cutting_speed=90,
+            feed_rate=0.05,
+            depth_of_cut=round(depth, 3),
+            stepover=0,
+            number_of_passes=max(1, int(math.ceil(width / 2.0))),
+            estimated_time=0.8,
+            setup_required=1,
+            priority=17,
+            spindle_speed=self._calculate_spindle_speed(diameter, 90),
+            coolant="Flood",
+            notes=f"External/O-ring groove depth={depth:.2f}mm"
+        )
+        self.operation_counter += 1
+        return [op]
+
+    def generate_chamfer_operations(self, chamfer: AdvancedMachiningFeature) -> List[MachiningOperation]:
+        """Generate chamfering/deburr operation."""
+        diameter = chamfer.diameter or chamfer.width or 1.0
+        op = MachiningOperation(
+            operation_id=self.operation_counter,
+            operation_name=f"Chamfer Ø{round(diameter, 2)}mm",
+            feature=chamfer,
+            strategy=MachiningStrategy.CHAMFERING,
+            tool_type=ToolType.CHAMFER_MILL,
+            tool_diameter=round(diameter, 3),
+            cutting_speed=150,
+            feed_rate=0.1,
+            depth_of_cut=round(chamfer.width or chamfer.depth or 0.5, 3),
+            stepover=0,
+            number_of_passes=1,
+            estimated_time=0.4,
+            setup_required=1,
+            priority=22,
+            spindle_speed=self._calculate_spindle_speed(diameter, 150),
+            coolant="Flood",
+            notes="Edge chamfer / deburring"
+        )
+        self.operation_counter += 1
+        return [op]
+
     def generate_all_advanced_operations(self) -> List[MachiningOperation]:
         """Generate operations for all advanced features"""
         self.operations = []
-        
+
         for feature in self.features:
             if hasattr(feature, 'feature_type'):
                 feat_type = feature.feature_type
-                
-                # Handle Turning Features
-                if feat_type == AdvancedFeatureType.BOSS_CIRCULAR:
+
+                # Turning & external taper features
+                if feat_type in (AdvancedFeatureType.BOSS_CIRCULAR, AdvancedFeatureType.TURNED_TAPER):
                     self.operations.extend(self.generate_turning_operations(feature))
-                
-                # Handle Threaded Features
+
+                # Internal threaded holes
                 elif feat_type == AdvancedFeatureType.HOLE_THREADED:
                     self.operations.extend(self.generate_thread_operations(feature))
-                
-                # Standard & Advanced Features
+
+                # External threads
+                elif feat_type == AdvancedFeatureType.THREAD_EXTERNAL:
+                    self.operations.extend(self.generate_external_thread_operations(feature))
+
+                # Circular grooves
+                elif feat_type == AdvancedFeatureType.GROOVE_CIRCULAR:
+                    self.operations.extend(self.generate_groove_operations(feature))
+
+                # Chamfers
+                elif feat_type in (FeatureType.CHAMFER, AdvancedFeatureType.CHAMFER):
+                    self.operations.extend(self.generate_chamfer_operations(feature))
+
+                # Holes & internal tapers
                 elif feat_type in [
                     FeatureType.HOLE_THROUGH,
                     FeatureType.HOLE_BLIND,
                     AdvancedFeatureType.HOLE_COUNTERBORE,
                     AdvancedFeatureType.HOLE_COUNTERSINK,
+                    AdvancedFeatureType.HOLE_TAPERED,
                 ]:
                     self.operations.extend(self.generate_hole_operations(feature))
+
+                # Pockets, slots, keyways
                 elif feat_type in [
                     FeatureType.POCKET_RECTANGULAR,
                     FeatureType.POCKET_CIRCULAR,
                     FeatureType.POCKET_IRREGULAR,
                     FeatureType.SLOT,
                     AdvancedFeatureType.T_SLOT,
+                    AdvancedFeatureType.KEYWAY,
                     AdvancedFeatureType.BOSS_RECTANGULAR,
                 ]:
                     self.operations.extend(self.generate_pocket_operations(feature))
+
                 elif feat_type == FeatureType.FACE_PLANAR:
                     self.operations.extend(self.generate_face_operations(feature))
-        
+
         self.operations.sort(key=lambda x: x.priority)
         return self.operations
 
 
 class AdvancedMachiningProcessPlanner:
     """Advanced FBM planner"""
-    
+
     def __init__(self, filepath: str):
         self.filepath = filepath
         self.recognizer = AdvancedFeatureRecognitionEngine(filepath)
         self.features = []
         self.operations = []
         self.patterns = []
-        
+
     def process(self) -> Dict:
         """Run advanced FBM process with operation grouping"""
         print("="*80)
         print("ADVANCED FBM SYSTEM")
         print("="*80)
-        
+
         print("\nRecognizing features...")
         self.features = self.recognizer.recognize_all_advanced_features()
         self.patterns = self.recognizer.detected_patterns
         print(f"Found {len(self.features)} features, {len(self.patterns)} patterns")
-        
+
         print("\nGenerating toolpaths...")
         generator = AdvancedToolpathGenerator(self.features)
         raw_operations = generator.generate_all_advanced_operations()
         print(f"Generated {len(raw_operations)} raw operations")
-        
+
         # AGGREGATION LOGIC: Group identical operations
-        # Key: (strategy, tool_type, tool_diameter, depth_of_cut)
         grouped_ops = {}
         for op in raw_operations:
-            # Round diameter for grouping key
             key = (
-                op.strategy, 
-                op.tool_type, 
-                round(op.tool_diameter, 2), 
+                op.strategy,
+                op.tool_type,
+                round(op.tool_diameter, 2),
                 round(op.depth_of_cut, 2)
             )
+            fid = getattr(op.feature, 'feature_id', None) if op.feature is not None else None
             if key not in grouped_ops:
                 grouped_ops[key] = {
                     'op': op,
                     'count': 1,
                     'total_time': op.estimated_time,
-                    'feature_ids': [op.feature.feature_id]
+                    'feature_ids': [fid] if fid is not None else []
                 }
             else:
                 grouped_ops[key]['count'] += 1
                 grouped_ops[key]['total_time'] += op.estimated_time
-                grouped_ops[key]['feature_ids'].append(op.feature.feature_id)
-        
+                if fid is not None:
+                    grouped_ops[key]['feature_ids'].append(fid)
+
         # Create final operation list from grouped data
         self.operations = []
         has_turning = any(op.strategy in [MachiningStrategy.ROUGHING, MachiningStrategy.FINISHING] and op.tool_type == ToolType.BORING_BAR for op in raw_operations)
         max_diameter = 0.0
-        
+
         for i, (key, data) in enumerate(grouped_ops.items()):
             op = data['op']
             count = data['count']
-            
+
             if has_turning and op.tool_type == ToolType.BORING_BAR and op.tool_diameter > max_diameter:
                 max_diameter = op.tool_diameter
 
-            # If multiple features, update name to reflect grouping
             new_name = op.operation_name
             if count > 1:
                 if "Drill" in new_name:
                     new_name = f"Drill {count}x {round(op.tool_diameter, 2)}mm Holes"
                 else:
                     new_name = f"{op.operation_name} ({count} features)"
-            
-            # Contextual Renaming: Rectangular Pocket on a turned part is usually a slotted drive
+
             if has_turning and "Rectangular Pocket" in new_name:
                 new_name = new_name.replace("Rectangular Pocket", "Slotted Drive (Live Tooling)")
 
-            # Update operation properties
             op.operation_id = len(self.operations) + 1
             op.operation_name = new_name
             op.estimated_time = round(data['total_time'], 2)
             op.notes = f"Grouped {count} identical features. " + op.notes if count > 1 else op.notes
             op.feature_ids = sorted({fid for fid in data['feature_ids'] if fid is not None})
-            
+
             self.operations.append(op)
-            
-        # Add Parting/Cut-off if it's a turned part
+
+        # Add Parting/Cut-off if it's a turned part (use feature_id=None to avoid colliding with real features)
         if has_turning:
             parting_op = MachiningOperation(
                 operation_id=len(self.operations) + 1,
                 operation_name=f"Parting / Cut-off (from Ø{round(max_diameter, 2)}mm bar)",
                 feature=AdvancedMachiningFeature(
-                    feature_id=999,
+                    feature_id=None,
                     feature_type=AdvancedFeatureType.FACE_PLANAR,
                     geometry={},
                 ),
@@ -1285,10 +2609,11 @@ class AdvancedMachiningProcessPlanner:
                 number_of_passes=1,
                 estimated_time=0.5,
                 setup_required=1,
-                priority=99, # Always last
-                spindle_speed=800, # Approx for parting
+                priority=99,
+                spindle_speed=800,
                 coolant="Flood",
-                notes="Final cut to separate from bar stock"
+                notes="Final cut to separate from bar stock",
+                feature_ids=[],
             )
             self.operations.append(parting_op)
             

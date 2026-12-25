@@ -231,277 +231,416 @@ class FeatureRecognitionEngine:
             print(f"Error loading CAD file: {e}")
             return False
 
-    def recognize_holes(self) -> List[MachiningFeature]:
-        """Detect internal cylindrical holes and calculate their properties with deduplication"""
-        holes = []
-        if not self.shape: return []
-        
-        detected_holes = {}
-        
-        explorer = TopExp_Explorer(self.shape, TopAbs_FACE)
-        while explorer.More():
-            face = explorer.Current()
-            topo_face = topods_Face(face)
-            adaptor = BRepAdaptor_Surface(topo_face)
-            
-            if adaptor.GetType() == GeomAbs_Cylinder:
-                cylinder = adaptor.Cylinder()
-                radius = round(cylinder.Radius(), 4)
-                diameter = round(2 * radius, 3)
-                
-                axis = cylinder.Axis()
-                direction = axis.Direction()
-                location = axis.Location()
-                
-                # Check if it's internal (hole) or external (boss/shaft)
-                # For a solid, the face normal points OUT of the material.
-                # If normal points TOWARDS the axis, it's a hole.
-                is_internal = self._is_internal_cylinder(topo_face, cylinder)
-                
-                if not is_internal:
-                    explorer.Next()
-                    continue
+    def _get_topo(self):
+        """Build or reuse a BRepTopologyIndex for self.shape."""
+        from brep_utils import BRepTopologyIndex
+        if getattr(self, '_topo_cache', None) is None or getattr(self, '_topo_shape', None) is not self.shape:
+            self._topo_cache = BRepTopologyIndex(self.shape)
+            self._topo_shape = self.shape
+        return self._topo_cache
 
-                # Deduplication key
-                v = [direction.X(), direction.Y(), direction.Z()]
-                p = [location.X(), location.Y(), location.Z()]
-                dot_pv = sum(p[i] * v[i] for i in range(3))
-                p_unique = tuple(round(p[i] - dot_pv * v[i], 2) for i in range(3))
-                v_unique = tuple(round(abs(v[i]), 3) for i in range(3))
-                
-                hole_key = (p_unique, v_unique, radius)
-                
-                props = GProp_GProps()
-                brepgprop_SurfaceProperties(topo_face, props)
-                face_area = props.Mass()
-                face_depth = face_area / (2 * math.pi * radius) if radius > 0 else 0
-                
-                if hole_key not in detected_holes:
-                    detected_holes[hole_key] = {
-                        'radius': radius,
-                        'diameter': diameter,
-                        'total_depth': face_depth,
-                        'total_area': face_area,
-                        'direction': direction,
-                        'location': location,
-                        'faces': [topo_face],
-                    }
-                else:
-                    detected_holes[hole_key]['total_depth'] += face_depth
-                    detected_holes[hole_key]['total_area'] += face_area
-                    detected_holes[hole_key]['faces'].append(topo_face)
-                    
-            explorer.Next()
-            
-        for key, data in detected_holes.items():
-            direction = data['direction']
-            hole_type = FeatureType.HOLE_THROUGH if data['total_depth'] > 50 else FeatureType.HOLE_BLIND
-            
+    def _is_hole_capped(self, group_records: List[Dict[str, Any]], topo) -> bool:
+        """Determine if an internal cylindrical hole has a closed bottom cap (Blind) vs open ends (Through)."""
+        from brep_utils import canonical_direction, face_normal_at, _to_xyz, _dot
+        ref_loc = _to_xyz(group_records[0]['loc'])
+        ref_dir = canonical_direction(*_to_xyz(group_records[0]['dir']))
+        group_fids = {r['face_idx'] for r in group_records}
+
+        for r in group_records:
+            f_idx = r['face_idx']
+            for n_idx in topo.face_neighbors.get(f_idx, set()):
+                if n_idx in group_fids:
+                    continue
+                nface = topo.face_by_index(n_idx)
+                if nface is None:
+                    continue
+                try:
+                    n_ad = BRepAdaptor_Surface(nface)
+                    ntype = n_ad.GetType()
+                except Exception:
+                    continue
+                if ntype == GeomAbs_Plane:
+                    p_dir = n_ad.Plane().Axis().Direction()
+                    p_u = canonical_direction(p_dir.X(), p_dir.Y(), p_dir.Z())
+                    if abs(_dot(p_u, ref_dir)) > 0.95:
+                        # Check whether this planar face is a solid circular cap (no inner hole wire)
+                        # A drill bottom or pocket floor covers the center axis or has only 1 wire loop
+                        from OCC.Core.TopAbs import TopAbs_WIRE
+                        wire_exp = TopExp_Explorer(nface, TopAbs_WIRE)
+                        wire_count = 0
+                        while wire_exp.More():
+                            wire_count += 1
+                            wire_exp.Next()
+                        if wire_count == 1:
+                            # Confirm it's near an end and doesn't span way outside the hole radius
+                            from brep_utils import face_radial_interval
+                            r_min, r_max = face_radial_interval(nface, ref_loc, ref_dir)
+                            if r_min < r['radius'] * 0.5 and r_max <= r['radius'] * 1.25:
+                                return True
+                elif ntype == GeomAbs_Cone:
+                    # Drill tip cone at bottom of a blind hole
+                    cone = n_ad.Cone()
+                    c_dir = cone.Axis().Direction()
+                    c_u = canonical_direction(c_dir.X(), c_dir.Y(), c_dir.Z())
+                    if abs(_dot(c_u, ref_dir)) > 0.95:
+                        semi_deg = math.degrees(abs(cone.SemiAngle()))
+                        if 40.0 <= semi_deg <= 75.0:
+                            from brep_utils import is_internal_revolved_face
+                            if is_internal_revolved_face(nface, cone.Axis().Location(), cone.Axis().Direction()):
+                                return True
+        return False
+
+    def recognize_holes(self, topo=None, claimed_faces=None) -> List[MachiningFeature]:
+        """Detect internal cylindrical holes with topological/coaxial 180-deg face merging."""
+        holes = []
+        if not self.shape:
+            return []
+
+        from brep_utils import (
+            canonical_direction,
+            compute_faces_metrics,
+            face_axial_interval,
+            group_coaxial_faces,
+            _to_xyz,
+        )
+
+        if topo is None:
+            topo = self._get_topo()
+        if claimed_faces is None:
+            claimed_faces = set()
+
+        cyl_records: List[Dict[str, Any]] = []
+        for f_idx in range(1, topo.num_faces + 1):
+            if f_idx in claimed_faces:
+                continue
+            topo_face = topo.face_by_index(f_idx)
+            adaptor = BRepAdaptor_Surface(topo_face)
+            if adaptor.GetType() != GeomAbs_Cylinder:
+                continue
+            cylinder = adaptor.Cylinder()
+            if not self._is_internal_cylinder(topo_face, cylinder):
+                continue
+            axis = cylinder.Axis()
+            loc = axis.Location()
+            direction = axis.Direction()
+            t_min, t_max = face_axial_interval(topo_face, loc, direction)
+            cyl_records.append({
+                'face': topo_face,
+                'face_idx': f_idx,
+                'loc': _to_xyz(loc),
+                'dir': canonical_direction(direction.X(), direction.Y(), direction.Z()),
+                'radius': float(cylinder.Radius()),
+                'is_internal': True,
+                't_min': t_min,
+                't_max': t_max,
+                'cylinder': cylinder,
+                'direction': direction,
+                'location': loc,
+            })
+
+        groups = group_coaxial_faces(cyl_records, topo, radius_tol=0.1, axial_gap_tol=0.2)
+        for grp in groups:
+            faces = [r['face'] for r in grp]
+            radius = sum(r['radius'] for r in grp) / len(grp)
+            diameter = round(2.0 * radius, 3)
+            ref_loc = grp[0]['loc']
+            ref_dir = grp[0]['dir']
+            t_vals = [face_axial_interval(r['face'], ref_loc, ref_dir) for r in grp]
+            t_min = min(t[0] for t in t_vals)
+            t_max = max(t[1] for t in t_vals)
+            depth = round(max(0.0, t_max - t_min), 2)
+            t_mid = 0.5 * (t_min + t_max)
+            center = (
+                round(ref_loc[0] + t_mid * ref_dir[0], 3),
+                round(ref_loc[1] + t_mid * ref_dir[1], 3),
+                round(ref_loc[2] + t_mid * ref_dir[2], 3),
+            )
+            metrics = compute_faces_metrics(faces)
+            is_blind = self._is_hole_capped(grp, topo)
+            hole_type = FeatureType.HOLE_BLIND if is_blind else FeatureType.HOLE_THROUGH
+
+            direction = grp[0]['direction']
             feature = MachiningFeature(
                 feature_id=self.feature_counter,
                 feature_type=hole_type,
-                geometry={'center': data['location'], 'axis': direction},
-                diameter=data['diameter'],
-                depth=round(data['total_depth'], 2),
-                area=round(data['total_area'], 2),
-                orientation={'x': round(direction.X(), 3), 'y': round(direction.Y(), 3), 'z': round(direction.Z(), 3)},
-                accessibility=self._determine_accessibility(direction),
-                faces=data['faces'],
+                geometry={'center': center, 'axis': direction, 'face_indices': [r['face_idx'] for r in grp]},
+                diameter=diameter,
+                depth=depth,
+                area=round(metrics['area'], 2),
+                orientation={'x': round(ref_dir[0], 3), 'y': round(ref_dir[1], 3), 'z': round(ref_dir[2], 3)},
+                accessibility=self._determine_accessibility(gp_Dir(ref_dir[0], ref_dir[1], ref_dir[2])),
+                faces=faces,
             )
             holes.append(feature)
             self.feature_counter += 1
-            
+
         return holes
 
     def _is_internal_cylinder(self, face, cylinder) -> bool:
-        """Helper to determine if a cylindrical face is internal or external"""
-        # Get a point on the surface (UV 0.5, 0.5)
-        u_min, u_max, v_min, v_max = breptools_UVBounds(face)
-        u_mid = (u_min + u_max) / 2.0
-        v_mid = (v_min + v_max) / 2.0
-        
-        # Evaluate point and normal
-        from OCC.Core.GeomLProp import GeomLProp_SLProps
-        surf = BRep_Tool.Surface(face)
-        props = GeomLProp_SLProps(surf, u_mid, v_mid, 1, 0.01)
-        
-        if not props.IsNormalDefined():
-            return True # Default to hole if unsure
-            
-        pnt = props.Value()
-        normal = props.Normal()
-        
-        # Direction from axis to point
-        axis = cylinder.Axis()
-        axis_loc = axis.Location()
-        axis_dir = axis.Direction()
-        
-        # Vector from axis_loc to pnt
-        vec_ap = gp_Vec(axis_loc, pnt)
-        # Vector from axis_loc to projection of pnt on axis
-        proj = vec_ap.Dot(gp_Vec(axis_dir))
-        pnt_on_axis = axis_loc.XYZ() + axis_dir.XYZ() * proj
-        
-        # Vector from axis to point
-        vec_radial = gp_Vec(gp_Pnt(pnt_on_axis), pnt)
-        
-        # If normal and vec_radial are OPPOSITE, normal points INTO the axis (it's a hole)
-        # Remember: Face normal points OUT of solid material.
-        # If it points TOWARDS the axis, the axis is outside the material (a hole).
-        dot = normal.X() * vec_radial.X() + normal.Y() * vec_radial.Y() + normal.Z() * vec_radial.Z()
-        
-        # Apply face orientation
-        from OCC.Core.TopAbs import TopAbs_REVERSED
-        if face.Orientation() == TopAbs_REVERSED:
-            dot = -dot
-            
-        return dot < 0
+        """Helper to determine if a cylindrical face is internal or external."""
+        try:
+            from brep_utils import is_internal_revolved_face
+            axis = cylinder.Axis()
+            return is_internal_revolved_face(face, axis.Location(), axis.Direction())
+        except Exception:
+            return False
 
-    def recognize_pockets(self) -> List[MachiningFeature]:
-        """Detect pocket-like features from planar faces"""
+    def recognize_pockets(self, topo=None, claimed_faces=None) -> List[MachiningFeature]:
+        """Detect pocket-like features ONLY from planar faces bounded by concave outer walls."""
         pockets = []
-        if not self.shape: return []
-        
-        explorer = TopExp_Explorer(self.shape, TopAbs_FACE)
-        while explorer.More():
-            face = explorer.Current()
-            topo_face = topods_Face(face)
+        if not self.shape:
+            return []
+
+        from brep_utils import (
+            canonical_direction,
+            compute_faces_metrics,
+            edge_concavity,
+            face_axial_interval,
+            _to_xyz,
+        )
+
+        if topo is None:
+            topo = self._get_topo()
+        if claimed_faces is None:
+            claimed_faces = set()
+
+        for f_idx in range(1, topo.num_faces + 1):
+            if f_idx in claimed_faces:
+                continue
+            topo_face = topo.face_by_index(f_idx)
             adaptor = BRepAdaptor_Surface(topo_face)
-            
-            if adaptor.GetType() == GeomAbs_Plane:
-                props = GProp_GProps()
-                brepgprop_SurfaceProperties(topo_face, props)
-                area = props.Mass()
-                
-                plane = adaptor.Plane()
-                normal = plane.Axis().Direction()
-                
-                # Identify internal planar faces (pockets) based on area and Z-orientation
-                if area < 5000 and abs(normal.Z()) > 0.7:
-                    bbox = Bnd_Box()
-                    brepbndlib_Add(topo_face, bbox)
-                    xmin, ymin, zmin, xmax, ymax, zmax = bbox.Get()
-                    
-                    width = xmax - xmin
-                    length = ymax - ymin
-                    aspect_ratio = max(width, length) / (min(width, length) + 0.001)
-                    
-                    if aspect_ratio < 1.5:
-                        pocket_type = FeatureType.POCKET_CIRCULAR
-                    elif aspect_ratio > 3:
-                        pocket_type = FeatureType.SLOT
-                    else:
-                        pocket_type = FeatureType.POCKET_RECTANGULAR
-                        
-                    feature = MachiningFeature(
-                        feature_id=self.feature_counter,
-                        feature_type=pocket_type,
-                        geometry={'plane': plane, 'normal': normal},
-                        width=width,
-                        length=length,
-                        area=area,
-                        depth=10.0, # Heuristic default
-                        orientation={'x': normal.X(), 'y': normal.Y(), 'z': normal.Z()},
-                        accessibility=self._determine_accessibility(normal),
-                        faces=[topo_face],
-                    )
-                    pockets.append(feature)
-                    self.feature_counter += 1
-            explorer.Next()
+            if adaptor.GetType() != GeomAbs_Plane:
+                continue
+
+            plane = adaptor.Plane()
+            normal = plane.Axis().Direction()
+            n_dir = canonical_direction(normal.X(), normal.Y(), normal.Z())
+            metrics = compute_faces_metrics([topo_face])
+            area = metrics['area']
+            if area >= 5000 or area < 1.0:
+                continue
+
+            nbrs = [n for n in topo.face_neighbors.get(f_idx, set()) if n != f_idx]
+            if not nbrs:
+                continue
+
+            concave_nbrs = 0
+            total_shared = 0
+            wall_heights: List[float] = []
+            for n_idx in nbrs:
+                nface = topo.face_by_index(n_idx)
+                for edge in topo.shared_edges(f_idx, n_idx):
+                    total_shared += 1
+                    conc = edge_concavity(edge, topo_face, nface)
+                    if conc == 'concave':
+                        concave_nbrs += 1
+                        t0, t1 = face_axial_interval(nface, _to_xyz(plane.Location()), n_dir)
+                        wall_heights.append(abs(t1 - t0))
+
+            if total_shared == 0 or (concave_nbrs / total_shared) < 0.75:
+                continue
+
+            bbox = metrics['bbox']
+            dx = bbox[3] - bbox[0]
+            dy = bbox[4] - bbox[1]
+            dz = bbox[5] - bbox[2]
+            dims = sorted([dx, dy, dz], reverse=True)
+            length, width = dims[0], dims[1]
+            aspect_ratio = length / (width + 0.001)
+            depth = round(max(wall_heights), 2) if wall_heights else 0.0
+
+            if aspect_ratio < 1.4:
+                pocket_type = FeatureType.POCKET_CIRCULAR
+            elif aspect_ratio > 3.0:
+                pocket_type = FeatureType.SLOT
+            else:
+                pocket_type = FeatureType.POCKET_RECTANGULAR
+
+            feature = MachiningFeature(
+                feature_id=self.feature_counter,
+                feature_type=pocket_type,
+                geometry={'plane': plane, 'normal': normal, 'center': metrics['center'], 'face_indices': [f_idx]},
+                width=round(width, 2),
+                length=round(length, 2),
+                area=round(area, 2),
+                depth=depth,
+                orientation={'x': round(n_dir[0], 3), 'y': round(n_dir[1], 3), 'z': round(n_dir[2], 3)},
+                accessibility=self._determine_accessibility(normal),
+                faces=[topo_face],
+            )
+            pockets.append(feature)
+            self.feature_counter += 1
         return pockets
 
-    def recognize_planar_faces(self) -> List[MachiningFeature]:
-        """Detect large planar surfaces for facing operations"""
+    def recognize_planar_faces(self, topo=None, claimed_faces=None) -> List[MachiningFeature]:
+        """Detect planar datum/shoulder surfaces with centers."""
         faces = []
-        if not self.shape: return []
-        
-        explorer = TopExp_Explorer(self.shape, TopAbs_FACE)
-        while explorer.More():
-            face = explorer.Current()
-            topo_face = topods_Face(face)
-            adaptor = BRepAdaptor_Surface(topo_face)
-            
-            if adaptor.GetType() == GeomAbs_Plane:
-                props = GProp_GProps()
-                brepgprop_SurfaceProperties(topo_face, props)
-                area = props.Mass()
-                
-                if area > 5000: # Threshold for "Large" face
-                    plane = adaptor.Plane()
-                    normal = plane.Axis().Direction()
-                    
-                    feature = MachiningFeature(
-                        feature_id=self.feature_counter,
-                        feature_type=FeatureType.FACE_PLANAR,
-                        geometry={'plane': plane, 'normal': normal},
-                        area=area,
-                        orientation={'x': normal.X(), 'y': normal.Y(), 'z': normal.Z()},
-                        accessibility=self._determine_accessibility(normal),
-                        faces=[topo_face],
-                    )
-                    faces.append(feature)
-                    self.feature_counter += 1
-            explorer.Next()
-        return faces
+        if not self.shape:
+            return []
 
-    def recognize_contoured_surfaces(self) -> List[MachiningFeature]:
-        """Detect complex 3D surfaces requiring ball-mill finishing"""
-        surfaces = []
-        if not self.shape: return []
-        
-        explorer = TopExp_Explorer(self.shape, TopAbs_FACE)
-        while explorer.More():
-            face = explorer.Current()
-            topo_face = topods_Face(face)
+        from brep_utils import canonical_direction, compute_faces_metrics
+
+        if topo is None:
+            topo = self._get_topo()
+        if claimed_faces is None:
+            claimed_faces = set()
+
+        for f_idx in range(1, topo.num_faces + 1):
+            if f_idx in claimed_faces:
+                continue
+            topo_face = topo.face_by_index(f_idx)
             adaptor = BRepAdaptor_Surface(topo_face)
-            surf_type = adaptor.GetType()
-            
-            if surf_type in (GeomAbs_BSplineSurface, GeomAbs_Sphere, GeomAbs_Torus):
-                props = GProp_GProps()
-                brepgprop_SurfaceProperties(topo_face, props)
-                area = props.Mass()
-                
+            if adaptor.GetType() != GeomAbs_Plane:
+                continue
+
+            metrics = compute_faces_metrics([topo_face])
+            area = metrics['area']
+            if area > 5000:
+                plane = adaptor.Plane()
+                normal = plane.Axis().Direction()
+                n_dir = canonical_direction(normal.X(), normal.Y(), normal.Z())
+
                 feature = MachiningFeature(
                     feature_id=self.feature_counter,
-                    feature_type=FeatureType.SURFACE_3D,
-                    geometry={'surface_type': str(surf_type)},
-                    area=area,
-                    accessibility='Multi-axis',
-                    surface_finish_required='Fine',
+                    feature_type=FeatureType.FACE_PLANAR,
+                    geometry={'plane': plane, 'normal': normal, 'center': metrics['center'], 'face_indices': [f_idx]},
+                    area=round(area, 2),
+                    orientation={'x': round(n_dir[0], 3), 'y': round(n_dir[1], 3), 'z': round(n_dir[2], 3)},
+                    accessibility=self._determine_accessibility(normal),
                     faces=[topo_face],
                 )
-                surfaces.append(feature)
+                faces.append(feature)
                 self.feature_counter += 1
-            explorer.Next()
+        return faces
+
+    def recognize_contoured_surfaces(self, topo=None, claimed_faces=None) -> List[MachiningFeature]:
+        """Detect complex 3D surfaces grouped by topological connectivity."""
+        surfaces = []
+        if not self.shape:
+            return []
+
+        from brep_utils import compute_faces_metrics
+
+        if topo is None:
+            topo = self._get_topo()
+        if claimed_faces is None:
+            claimed_faces = set()
+
+        candidate_indices = set()
+        for f_idx in range(1, topo.num_faces + 1):
+            if f_idx in claimed_faces:
+                continue
+            topo_face = topo.face_by_index(f_idx)
+            adaptor = BRepAdaptor_Surface(topo_face)
+            if adaptor.GetType() in (GeomAbs_BSplineSurface, GeomAbs_Sphere, GeomAbs_Torus):
+                candidate_indices.add(f_idx)
+
+        visited = set()
+        for start in sorted(candidate_indices):
+            if start in visited:
+                continue
+            comp = []
+            stack = [start]
+            visited.add(start)
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for nb in topo.face_neighbors.get(cur, set()):
+                    if nb in candidate_indices and nb not in visited:
+                        visited.add(nb)
+                        stack.append(nb)
+
+            comp_faces = [topo.face_by_index(i) for i in comp]
+            metrics = compute_faces_metrics(comp_faces)
+            feature = MachiningFeature(
+                feature_id=self.feature_counter,
+                feature_type=FeatureType.SURFACE_3D,
+                geometry={'surface_type': 'grouped_freeform', 'center': metrics['center'], 'face_indices': comp},
+                area=round(metrics['area'], 2),
+                accessibility='Multi-axis',
+                surface_finish_required='Fine',
+                faces=comp_faces,
+            )
+            surfaces.append(feature)
+            self.feature_counter += 1
         return surfaces
 
-    def recognize_fillets_chamfers(self) -> List[MachiningFeature]:
-        """Detect edge features"""
+    def recognize_fillets_chamfers(self, topo=None, claimed_faces=None) -> List[MachiningFeature]:
+        """
+        Detect genuine fillet faces (small-radius torus or tangent partial-arc cylinders)
+        and narrow bevel chamfer faces. Never classifies bare circular boundary edges as fillets.
+        """
         features = []
-        if not self.shape: return []
-        
-        explorer = TopExp_Explorer(self.shape, TopAbs_EDGE)
-        while explorer.More():
-            edge = explorer.Current()
-            topo_edge = topods_Edge(edge)
-            adaptor = BRepAdaptor_Curve(topo_edge)
-            
-            if adaptor.GetType() == GeomAbs_Circle:
-                circle = adaptor.Circle()
-                radius = circle.Radius()
-                
-                if radius < 20: # Heuristic for fillets
-                    feature = MachiningFeature(
+        if not self.shape:
+            return []
+
+        from brep_utils import (
+            compute_faces_metrics,
+            edge_concavity,
+            face_angular_span_deg,
+            is_internal_revolved_face,
+        )
+
+        if topo is None:
+            topo = self._get_topo()
+        if claimed_faces is None:
+            claimed_faces = set()
+
+        for f_idx in range(1, topo.num_faces + 1):
+            if f_idx in claimed_faces:
+                continue
+            topo_face = topo.face_by_index(f_idx)
+            adaptor = BRepAdaptor_Surface(topo_face)
+            stype = adaptor.GetType()
+
+            if stype == GeomAbs_Torus:
+                torus = adaptor.Torus()
+                minor_r = float(torus.MinorRadius())
+                if minor_r < 10.0:
+                    metrics = compute_faces_metrics([topo_face])
+                    features.append(MachiningFeature(
                         feature_id=self.feature_counter,
                         feature_type=FeatureType.FILLET,
-                        geometry={'radius': radius},
-                        diameter=2 * radius,
+                        geometry={'radius': round(minor_r, 3), 'center': metrics['center'], 'face_indices': [f_idx]},
+                        diameter=round(2.0 * minor_r, 3),
+                        area=round(metrics['area'], 2),
                         surface_finish_required='Fine',
-                        edges=[topo_edge],
-                    )
-                    features.append(feature)
+                        faces=[topo_face],
+                    ))
                     self.feature_counter += 1
-            explorer.Next()
+            elif stype == GeomAbs_Cylinder:
+                cyl = adaptor.Cylinder()
+                radius = float(cyl.Radius())
+                if radius < 12.0:
+                    from brep_utils import are_axes_coaxial, _to_xyz
+                    axis = cyl.Axis()
+                    span = face_angular_span_deg(topo_face, axis.Location(), axis.Direction())
+                    if span < 200.0:
+                        smooth_nbrs = 0
+                        for n_idx in topo.face_neighbors.get(f_idx, set()):
+                            nface = topo.face_by_index(n_idx)
+                            try:
+                                nad = BRepAdaptor_Surface(nface)
+                                if nad.GetType() == GeomAbs_Cylinder:
+                                    nax = nad.Cylinder().Axis()
+                                    if are_axes_coaxial(_to_xyz(axis.Location()), _to_xyz(axis.Direction()), _to_xyz(nax.Location()), _to_xyz(nax.Direction())):
+                                        continue
+                            except Exception:
+                                pass
+                            if any(edge_concavity(e, topo_face, nface) == 'smooth' for e in topo.shared_edges(f_idx, n_idx)):
+                                smooth_nbrs += 1
+                        if smooth_nbrs >= 2:
+                            metrics = compute_faces_metrics([topo_face])
+                            features.append(MachiningFeature(
+                                feature_id=self.feature_counter,
+                                feature_type=FeatureType.FILLET,
+                                geometry={'radius': round(radius, 3), 'center': metrics['center'], 'face_indices': [f_idx]},
+                                diameter=round(2.0 * radius, 3),
+                                area=round(metrics['area'], 2),
+                                surface_finish_required='Fine',
+                                faces=[topo_face],
+                            ))
+                            self.feature_counter += 1
         return features
 
     def _determine_accessibility(self, normal: Any) -> str:

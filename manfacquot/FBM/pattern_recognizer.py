@@ -58,18 +58,26 @@ class PatternRecognizer:
         self.ANGLE_TOLERANCE = 2.0  # degrees tolerance for angle matching
         self.MIN_PATTERN_COUNT = 2  # Minimum features to form a pattern
         
+    NON_PATTERNABLE_TYPES = {
+        "Planar Face",
+        "Circular Boss",
+        "Turned Taper",
+        "3D Surface",
+        "External Thread",
+        "Thread",
+    }
+
     def recognize_all_patterns(self) -> List[FeaturePattern]:
         """Recognize all patterns in the feature set"""
         patterns = []
         
-        # Group features by type
+        # Group patternable features by type (only features with valid centers)
         feature_groups = self._group_features_by_type()
         
         for feature_type, feature_list in feature_groups.items():
             if len(feature_list) < self.MIN_PATTERN_COUNT:
                 continue
             
-            # Try to detect different pattern types
             linear_patterns = self.detect_linear_patterns(feature_list)
             patterns.extend(linear_patterns)
             
@@ -85,39 +93,55 @@ class PatternRecognizer:
         return patterns
     
     def _group_features_by_type(self) -> Dict:
-        """Group features by their type"""
+        """Group patternable features that have a valid center position by their type."""
         groups = {}
         for feature in self.features:
-            feat_type = feature.feature_type.value
-            if feat_type not in groups:
-                groups[feat_type] = []
-            groups[feat_type].append(feature)
+            feat_type = feature.feature_type.value if hasattr(feature.feature_type, 'value') else str(feature.feature_type)
+            if feat_type in self.NON_PATTERNABLE_TYPES:
+                continue
+            if self._get_feature_center(feature) is None:
+                continue
+            groups.setdefault(feat_type, []).append(feature)
         return groups
     
-    def _get_feature_center(self, feature) -> Tuple[float, float, float]:
-        """Extract center position from feature geometry"""
-        # Try to get center from geometry
-        if 'center' in feature.geometry:
-            center = feature.geometry['center']
-            return (center.X(), center.Y(), center.Z())
-        
-        # Otherwise estimate from bounding box or other properties
-        return (0.0, 0.0, 0.0)
+    def _get_feature_center(self, feature) -> Optional[Tuple[float, float, float]]:
+        """Extract center position from feature geometry, or return None if unavailable."""
+        geom = getattr(feature, 'geometry', None)
+        if not isinstance(geom, dict) or 'center' not in geom:
+            return None
+        center = geom['center']
+        if center is None:
+            return None
+        if isinstance(center, (tuple, list)) and len(center) >= 3:
+            return (float(center[0]), float(center[1]), float(center[2]))
+        if isinstance(center, dict) and all(k in center for k in ('x', 'y', 'z')):
+            return (float(center['x']), float(center['y']), float(center['z']))
+        if hasattr(center, 'X') and hasattr(center, 'Y') and hasattr(center, 'Z'):
+            return (float(center.X()), float(center.Y()), float(center.Z()))
+        return None
     
+    def _diameters_match(self, f1, f2) -> bool:
+        """Ensure patterned features have compatible primary diameters."""
+        d1 = float(getattr(f1, 'diameter', 0.0) or 0.0)
+        d2 = float(getattr(f2, 'diameter', 0.0) or 0.0)
+        if d1 <= 0.0 and d2 <= 0.0:
+            return True
+        if d1 <= 0.0 or d2 <= 0.0:
+            return False
+        return abs(d1 - d2) <= max(0.5, 0.10 * max(d1, d2))
+
     def detect_linear_patterns(self, features: List) -> List[FeaturePattern]:
         """
-        Detect linear patterns (features arranged in a straight line)
-        Example: Row of holes
+        Detect linear patterns (3+ identical features arranged in a straight line).
         """
         patterns = []
-        
-        if len(features) < self.MIN_PATTERN_COUNT:
+        valid = [(f, self._get_feature_center(f)) for f in features]
+        valid = [(f, c) for f, c in valid if c is not None]
+        if len(valid) < 3:
             return patterns
         
-        # Get feature centers
-        centers = [self._get_feature_center(f) for f in features]
-        
-        # Try all pairs as potential pattern starts
+        features = [f for f, _ in valid]
+        centers = [c for _, c in valid]
         used_features = set()
         
         for i in range(len(features)):
@@ -125,40 +149,32 @@ class PatternRecognizer:
                 continue
                 
             for j in range(i + 1, len(features)):
-                if j in used_features:
+                if j in used_features or not self._diameters_match(features[i], features[j]):
                     continue
                 
-                # Calculate direction vector
                 dx = centers[j][0] - centers[i][0]
                 dy = centers[j][1] - centers[i][1]
                 dz = centers[j][2] - centers[i][2]
                 
                 spacing = math.sqrt(dx**2 + dy**2 + dz**2)
-                if spacing < 0.1:  # Too close
+                if spacing < 0.1:
                     continue
                 
-                # Normalize direction
                 direction = (dx/spacing, dy/spacing, dz/spacing)
-                
-                # Find all features along this line
                 pattern_features = [i, j]
                 
                 for k in range(len(features)):
                     if k in [i, j] or k in used_features:
                         continue
-                    
-                    # Check if feature k is along the same line
+                    if not self._diameters_match(features[i], features[k]):
+                        continue
                     if self._is_on_line(centers[i], direction, spacing, centers[k]):
                         pattern_features.append(k)
                 
-                # If we found a pattern with enough features
-                if len(pattern_features) >= self.MIN_PATTERN_COUNT:
-                    # Sort by distance along line
+                if len(pattern_features) >= 3:
                     pattern_features.sort(key=lambda idx: self._distance_along_line(
                         centers[i], direction, centers[idx]
                     ))
-                    
-                    # Verify consistent spacing
                     spacings = []
                     for p in range(len(pattern_features) - 1):
                         idx1, idx2 = pattern_features[p], pattern_features[p + 1]
@@ -168,10 +184,8 @@ class PatternRecognizer:
                     avg_spacing = sum(spacings) / len(spacings)
                     max_deviation = max(abs(s - avg_spacing) for s in spacings)
                     
-                    if max_deviation < self.POSITION_TOLERANCE:
-                        # Valid linear pattern
+                    if avg_spacing > 0.1 and max_deviation < self.POSITION_TOLERANCE:
                         feature_ids = [features[idx].feature_id for idx in pattern_features]
-                        
                         pattern = FeaturePattern(
                             pattern_type=PatternType.LINEAR,
                             feature_ids=feature_ids,
@@ -188,130 +202,132 @@ class PatternRecognizer:
     
     def detect_circular_patterns(self, features: List) -> List[FeaturePattern]:
         """
-        Detect circular/radial patterns (features arranged in a circle)
-        Example: Bolt circle, radial holes
+        Detect circular/radial patterns (3+ identical-size features arranged in a circle).
         """
         patterns = []
-        
-        if len(features) < 3:  # Need at least 3 for circular pattern
+        valid = [(f, self._get_feature_center(f)) for f in features]
+        valid = [(f, c) for f, c in valid if c is not None]
+        if len(valid) < 3:
             return patterns
         
-        centers = [self._get_feature_center(f) for f in features]
+        features = [f for f, _ in valid]
+        centers = [c for _, c in valid]
         
-        # Try to find circular arrangement
-        # Use first 3 points to determine circle center
         for i in range(len(features)):
             for j in range(i + 1, len(features)):
+                if not self._diameters_match(features[i], features[j]):
+                    continue
                 for k in range(j + 1, len(features)):
-                    # Calculate circle center from 3 points
+                    if not self._diameters_match(features[i], features[k]):
+                        continue
                     circle_center = self._calculate_circle_center_3d(
                         centers[i], centers[j], centers[k]
                     )
-                    
                     if circle_center is None:
                         continue
-                    
-                    # Calculate radius
                     radius = math.sqrt(sum((centers[i][d] - circle_center[d])**2 for d in range(3)))
+                    if radius < 0.5:
+                        continue
                     
-                    # Check how many other features fit this circle
                     pattern_features = [i, j, k]
-                    
                     for m in range(len(features)):
-                        if m in pattern_features:
+                        if m in pattern_features or not self._diameters_match(features[i], features[m]):
                             continue
-                        
                         dist = math.sqrt(sum((centers[m][d] - circle_center[d])**2 for d in range(3)))
                         if abs(dist - radius) < self.POSITION_TOLERANCE:
                             pattern_features.append(m)
                     
                     if len(pattern_features) >= 3:
-                        # Calculate angle between features
-                        if len(pattern_features) > 0:
-                            avg_angle = 360.0 / len(pattern_features)
-                        else:
-                            avg_angle = 0.0
-                        
+                        avg_angle = 360.0 / len(pattern_features)
                         feature_ids = [features[idx].feature_id for idx in pattern_features]
-                        
                         pattern = FeaturePattern(
                             pattern_type=PatternType.CIRCULAR,
                             feature_ids=feature_ids,
                             pattern_count=len(feature_ids),
                             angle=avg_angle,
                             center=circle_center,
+                            radius=radius,
                             confidence=0.9
                         )
                         patterns.append(pattern)
-                        return patterns  # Return first found circular pattern
+                        return patterns
         
         return patterns
     
     def detect_grid_patterns(self, features: List) -> List[FeaturePattern]:
         """
-        Detect 2D grid patterns (rows and columns)
-        Example: Grid of mounting holes
+        Detect 2D grid patterns (rows and columns) and verify exact grid membership.
         """
         patterns = []
-        
-        if len(features) < 4:  # Need at least 2x2 grid
+        valid = [(f, self._get_feature_center(f)) for f in features]
+        valid = [(f, c) for f, c in valid if c is not None]
+        if len(valid) < 4:
             return patterns
         
-        centers = [self._get_feature_center(f) for f in features]
+        features = [f for f, _ in valid]
+        centers = [c for _, c in valid]
         
-        # Try to detect regular grid spacing in X and Y
         x_spacings = []
         y_spacings = []
-        
         for i in range(len(centers)):
             for j in range(i + 1, len(centers)):
                 dx = abs(centers[j][0] - centers[i][0])
                 dy = abs(centers[j][1] - centers[i][1])
                 dz = abs(centers[j][2] - centers[i][2])
-                
-                # Only consider points in same Z plane
                 if dz < self.POSITION_TOLERANCE:
-                    if dx > 0.1:
+                    if dx > 0.5:
                         x_spacings.append(dx)
-                    if dy > 0.1:
+                    if dy > 0.5:
                         y_spacings.append(dy)
         
         if x_spacings and y_spacings:
-            # Look for dominant spacing values
             x_spacing = self._find_dominant_spacing(x_spacings)
             y_spacing = self._find_dominant_spacing(y_spacings)
-            
             if x_spacing and y_spacing:
-                # Count how many features fit the grid
-                grid_features = list(range(len(features)))
+                # Verify which features actually lie on the (x_spacing, y_spacing) lattice
+                ref_x = min(c[0] for c in centers)
+                ref_y = min(c[1] for c in centers)
+                ref_z = centers[0][2]
+                verified = []
+                for idx, c in enumerate(centers):
+                    if abs(c[2] - ref_z) > self.POSITION_TOLERANCE:
+                        continue
+                    rx = (c[0] - ref_x) / x_spacing
+                    ry = (c[1] - ref_y) / y_spacing
+                    err_x = abs(rx - round(rx)) * x_spacing
+                    err_y = abs(ry - round(ry)) * y_spacing
+                    if err_x < self.POSITION_TOLERANCE and err_y < self.POSITION_TOLERANCE:
+                        verified.append(idx)
                 
-                if len(grid_features) >= 4:
-                    feature_ids = [features[idx].feature_id for idx in grid_features]
-                    
-                    pattern = FeaturePattern(
-                        pattern_type=PatternType.GRID,
-                        feature_ids=feature_ids,
-                        pattern_count=len(feature_ids),
-                        spacing=min(x_spacing, y_spacing),
-                        confidence=0.8
-                    )
-                    patterns.append(pattern)
+                if len(verified) >= 4:
+                    distinct_rows = len({round((centers[i][1] - ref_y) / y_spacing) for i in verified})
+                    distinct_cols = len({round((centers[i][0] - ref_x) / x_spacing) for i in verified})
+                    if distinct_rows >= 2 and distinct_cols >= 2:
+                        feature_ids = [features[idx].feature_id for idx in verified]
+                        pattern = FeaturePattern(
+                            pattern_type=PatternType.GRID,
+                            feature_ids=feature_ids,
+                            pattern_count=len(feature_ids),
+                            spacing=min(x_spacing, y_spacing),
+                            confidence=0.85
+                        )
+                        patterns.append(pattern)
         
         return patterns
     
     def detect_mirror_patterns(self, features: List) -> List[FeaturePattern]:
         """
-        Detect mirror symmetry
-        Example: Symmetric part features
+        Detect mirror symmetry across XY, XZ, YZ planes (excluding on-plane features).
         """
         patterns = []
-        
-        if len(features) < 2:
+        valid = [(f, self._get_feature_center(f)) for f in features]
+        valid = [(f, c) for f, c in valid if c is not None]
+        if len(valid) < 2:
             return patterns
         
-        centers = [self._get_feature_center(f) for f in features]
+        features = [f for f, _ in valid]
+        centers = [c for _, c in valid]
         
-        # Try different mirror planes (XY, XZ, YZ at origin)
         mirror_planes = [
             ('XY', 2),  # Mirror across XY plane (flip Z)
             ('XZ', 1),  # Mirror across XZ plane (flip Y)
@@ -325,16 +341,23 @@ class PatternRecognizer:
             for i in range(len(features)):
                 if i in used_indices:
                     continue
+                # Ignore features lying directly on the mirror plane
+                if abs(centers[i][flip_axis]) < self.POSITION_TOLERANCE:
+                    continue
                 
-                # Calculate mirrored position
                 mirrored_pos = list(centers[i])
                 mirrored_pos[flip_axis] = -mirrored_pos[flip_axis]
                 
-                # Find matching feature
                 for j in range(i + 1, len(features)):
                     if j in used_indices:
                         continue
-                    
+                    if abs(centers[j][flip_axis]) < self.POSITION_TOLERANCE:
+                        continue
+                    if not self._diameters_match(features[i], features[j]):
+                        continue
+                    pair_sep = math.sqrt(sum((centers[j][d] - centers[i][d])**2 for d in range(3)))
+                    if pair_sep <= 1.0:
+                        continue
                     dist = math.sqrt(sum((centers[j][d] - mirrored_pos[d])**2 for d in range(3)))
                     if dist < self.POSITION_TOLERANCE:
                         mirrored_pairs.append((i, j))

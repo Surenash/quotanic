@@ -278,3 +278,133 @@ class SmartViewSerializerAndPermissionTests(TestCase):
         client.force_authenticate(user=self.other_customer)
         r_other = client.get(reverse("fbm_analysis", kwargs={"id": self.design.id}))
         self.assertEqual(r_other.status_code, status.HTTP_403_FORBIDDEN)
+
+
+class SmartViewFBMRegressionTests(TestCase):
+    def test_pattern_recognizer_ignores_missing_centers_and_on_plane_features(self):
+        import os
+        import sys
+        from types import SimpleNamespace
+
+        fbm_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "FBM")
+        if fbm_dir not in sys.path:
+            sys.path.insert(0, fbm_dir)
+        from pattern_recognizer import PatternRecognizer
+
+        class _EnumLike:
+            def __init__(self, val):
+                self.value = val
+
+        # Missing centers must NOT default to (0,0,0) or form a mirror pattern
+        no_center = [
+            SimpleNamespace(feature_id=i, feature_type=_EnumLike("Fillet"), geometry={"radius": 1.0})
+            for i in range(10)
+        ]
+        self.assertEqual(PatternRecognizer(no_center).recognize_all_patterns(), [])
+
+        # On-axis / on-plane holes at x=0 must NOT mirror against each other across YZ plane
+        on_axis = [
+            SimpleNamespace(feature_id=0, feature_type=_EnumLike("Blind Hole"), geometry={"center": (0.0, 0.0, 10.0)}),
+            SimpleNamespace(feature_id=1, feature_type=_EnumLike("Blind Hole"), geometry={"center": (0.0, 0.0, 20.0)}),
+        ]
+        mirror_only = PatternRecognizer(on_axis).detect_mirror_patterns(on_axis)
+        yz_mirrors = [p for p in mirror_only if p.direction == ("YZ",)]
+        self.assertEqual(yz_mirrors, [])
+
+        # True symmetric holes across YZ plane SHOULD be detected
+        sym_holes = [
+            SimpleNamespace(feature_id=0, feature_type=_EnumLike("Through Hole"), geometry={"center": (-10.0, 5.0, 0.0)}),
+            SimpleNamespace(feature_id=1, feature_type=_EnumLike("Through Hole"), geometry={"center": (10.0, 5.0, 0.0)}),
+        ]
+        sym_patterns = PatternRecognizer(sym_holes).detect_mirror_patterns(sym_holes)
+        self.assertTrue(any(p.direction == ("YZ",) and set(p.feature_ids) == {0, 1} for p in sym_patterns))
+
+        # Non-patternable feature types must be excluded
+        non_pat = [
+            SimpleNamespace(feature_id=0, feature_type=_EnumLike("Planar Face"), geometry={"center": (-10.0, 0.0, 0.0)}),
+            SimpleNamespace(feature_id=1, feature_type=_EnumLike("Planar Face"), geometry={"center": (10.0, 0.0, 0.0)}),
+            SimpleNamespace(feature_id=2, feature_type=_EnumLike("External Thread"), geometry={"center": (-10.0, 0.0, 0.0)}),
+            SimpleNamespace(feature_id=3, feature_type=_EnumLike("External Thread"), geometry={"center": (10.0, 0.0, 0.0)}),
+            SimpleNamespace(feature_id=4, feature_type=_EnumLike("Turned Taper"), geometry={"center": (-10.0, 0.0, 0.0)}),
+            SimpleNamespace(feature_id=5, feature_type=_EnumLike("Turned Taper"), geometry={"center": (10.0, 0.0, 0.0)}),
+        ]
+        self.assertEqual(PatternRecognizer(non_pat).recognize_all_patterns(), [])
+
+    def test_pattern_recognizer_grid_filters_only_lattice_members(self):
+        import os
+        import sys
+        from types import SimpleNamespace
+
+        fbm_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "FBM")
+        if fbm_dir not in sys.path:
+            sys.path.insert(0, fbm_dir)
+        from pattern_recognizer import PatternRecognizer
+
+        class _EnumLike:
+            def __init__(self, val):
+                self.value = val
+
+        holes = [
+            SimpleNamespace(feature_id=0, feature_type=_EnumLike("Through Hole"), geometry={"center": (0.0, 0.0, 0.0)}),
+            SimpleNamespace(feature_id=1, feature_type=_EnumLike("Through Hole"), geometry={"center": (10.0, 0.0, 0.0)}),
+            SimpleNamespace(feature_id=2, feature_type=_EnumLike("Through Hole"), geometry={"center": (0.0, 10.0, 0.0)}),
+            SimpleNamespace(feature_id=3, feature_type=_EnumLike("Through Hole"), geometry={"center": (10.0, 10.0, 0.0)}),
+            # Outlier NOT on grid
+            SimpleNamespace(feature_id=4, feature_type=_EnumLike("Through Hole"), geometry={"center": (3.7, 6.2, 0.0)}),
+        ]
+        grids = PatternRecognizer(holes).detect_grid_patterns(holes)
+        self.assertEqual(len(grids), 1)
+        self.assertEqual(set(grids[0].feature_ids), {0, 1, 2, 3})
+
+    def test_feature_mesh_prefers_faces_over_edges(self):
+        from designs.feature_mesh import _resolve_feature_face_indices
+
+        class _FakeShape:
+            def __init__(self, stype, key):
+                self._stype = stype
+                self.key = key
+
+            def ShapeType(self):
+                return self._stype
+
+        class _FakeFaceMap:
+            def __init__(self, mapping):
+                self._m = mapping
+
+            def FindIndex(self, obj):
+                return self._m.get(obj.key, 0)
+
+        class _FakeEdgeFaceMap:
+            def __init__(self, mapping):
+                self._m = mapping
+
+            def Contains(self, obj):
+                return obj.key in self._m
+
+            def FindFromKey(self, obj):
+                return self._m[obj.key]
+
+        class _FakeFeature:
+            def __init__(self, faces, edges):
+                self.faces = faces
+                self.edges = edges
+
+        f_map = _FakeFaceMap({"f1": 1, "f2": 2})
+        ef_map = _FakeEdgeFaceMap({"e1": [_FakeShape("FACE", "f1"), _FakeShape("FACE", "f2")]})
+
+        # When faces are present, auxiliary edges must NOT pull in adjacent face f2
+        feat_with_faces = _FakeFeature([_FakeShape("FACE", "f1")], [_FakeShape("EDGE", "e1")])
+        self.assertEqual(_resolve_feature_face_indices(feat_with_faces, f_map, ef_map, "FACE", "EDGE"), {1})
+
+        # When faces are empty, edges still fall back cleanly
+        feat_edges_only = _FakeFeature([], [_FakeShape("EDGE", "e1")])
+        self.assertEqual(_resolve_feature_face_indices(feat_edges_only, f_map, ef_map, "FACE", "EDGE"), {1, 2})
+
+    def test_intelligence_categorizes_new_feature_types(self):
+        self.assertEqual(fbm_manufacturing_intelligence._classify_feature_category("External Thread"), "Holes & Bores")
+        self.assertEqual(fbm_manufacturing_intelligence._classify_feature_category("Turned Taper"), "Bosses & Turned")
+        self.assertEqual(fbm_manufacturing_intelligence._classify_feature_category("Tapered Hole"), "Holes & Bores")
+        self.assertEqual(fbm_manufacturing_intelligence._classify_feature_category("Chamfer"), "Fillets & Chamfers")
+        self.assertEqual(fbm_manufacturing_intelligence._classify_feature_category("Keyway"), "Slots & Grooves")
+        self.assertEqual(fbm_manufacturing_intelligence._classify_feature_category("Circular Groove (O-Ring)"), "Slots & Grooves")
+

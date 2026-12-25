@@ -1,3 +1,29 @@
+# Smart View & FBM Feature Recognition Fixes
+
+- [x] Create `manfacquot/FBM/brep_utils.py` (topology index, concavity, coaxial/axial clustering, normal/span/metrics helpers)
+- [x] Fix `manfacquot/FBM/FBM_core.py` (coaxial hole merging + end-cap Through/Blind, face-based fillets/chamfers, concave-wall pockets, grouped 3D surfaces)
+- [x] Overhaul `manfacquot/FBM/FBM_advanced.py` (strict face ownership, `THREAD_EXTERNAL`/`TURNED_TAPER`, helical B-spline + periodic cone thread detectors, conical classification, torus/tangent fillets, counterbores, turning grooves, planar feature classification, toolpaths)
+- [x] Fix `manfacquot/FBM/pattern_recognizer.py` (missing center handling, exclude non-patternable types, mirror-plane exclusion, verified grid filtering)
+- [x] Harden `manfacquot/designs/feature_mesh.py` (`faces` preferred over `edges`) & align `manfacquot/pages/SmartViewPage/featureUtils.ts` (thread dimension display)
+- [x] Verify with real OpenCASCADE on `Bit tool.STEP` and `cube_10mm.step` via Docker
+- [x] Add regression tests, run Django tests, `py_compile`, and `npm run build`, and record review results
+
+## Review (FBM Feature Recognition Overhaul)
+- **OpenCASCADE (`quotanic-occ-test:latest`, `pythonocc-core` 7.7+):**
+  - `Bit tool.STEP` (123 B-Rep faces, 10,938 triangles): **229 features / 21 patterns → 35 features / 1 pattern**, **10,938/10,938 triangles (100.0%)**, **0** duplicate face ownership, **0** unowned faces.
+    - Breakdown: `12 Planar Face`, `7 Circular Boss` (all 2-face 360°), `5 Chamfer` (all 2-face 360°), `4 Keyway`, `3 Tapered Hole`, `1 Circular Groove (O-Ring)` (2-face 360°), `1 External Thread` (`M18.0x1.18`, 10.53mm, 70 faces, 8,732 tris), `1 Through Hole` (`Ø16.00 × 50.00mm`, 2-face 360°), `1 Turned Taper` (`Ø22.50 × 35.00mm`, 15.5°, 2-face 360°).
+    - Pattern: 1 valid `Mirror Symmetry` pattern across the 4 drive flats (`fids=[27, 29, 30, 31]`). Zero bogus 126-feature fillet patterns.
+    - Annular flange shoulders (`f93`, `f95`, `f100`) cleanly classify as `Planar Face` (not `Slot`/`Keyway`).
+  - `cube_10mm.step` (6 faces, 12 triangles): **6 `Planar Face`**, **0** patterns, **12/12 (100.0%)**, **0** duplicate/unowned faces.
+  - Real bugs caught and fixed via live OCC verification: `BRep_Tool.CurveOnSurface` returns a `list` (not `tuple`) in OCC 7.7+; coaxial seam edges on split 180° cylinders falsely triggered fillet detection; thread BFS absorbed large planar end cap `f103`; annular shoulders adjacent to external cylinders fell through to `Keyway`/`Slot`; tiny `< 2.0 mm²` hole bottoms fell through to `Circular Pocket`.
+- **Tests & Build:**
+  - `designs.test_smart_view`: **8/8 OK** (`0.989s`, `System check identified no issues`).
+  - Earlier combined run (`designs.test_smart_view` + `accounts`/`designs`/`quotes`/`orders` audit suites): **27/27 OK** (`8.825s`).
+  - `py_compile` passed on all modified Python files.
+  - Frontend build (`VITE_API_BASE_URL="" npm run build`): **exit 0** (`dist/` built in `15.75s`).
+
+---
+
 # Smart View Engineering Workspace Implementation
 
 ## Phase 1: FBM Geometry Tracking & Engine Bug Fixes

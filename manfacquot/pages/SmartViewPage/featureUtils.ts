@@ -133,6 +133,12 @@ export const formatOrientation = (
 };
 
 export const formatPrimaryDimension = (f: FBMFeature): string => {
+  if (f.thread_type) {
+    if (typeof f.depth === 'number' && Number.isFinite(f.depth) && f.depth > 0) {
+      return `${f.thread_type} · ${f.depth.toFixed(1)}mm`;
+    }
+    return f.thread_type;
+  }
   if (typeof f.diameter === 'number' && Number.isFinite(f.diameter) && f.diameter > 0) {
     if (typeof f.depth === 'number' && Number.isFinite(f.depth) && f.depth > 0) {
       return `Ø${f.diameter.toFixed(1)} × ${f.depth.toFixed(1)}mm`;

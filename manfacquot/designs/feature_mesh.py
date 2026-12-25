@@ -73,8 +73,9 @@ def _resolve_feature_face_indices(feature, face_map, edge_face_map, topabs_face,
 
     for f in getattr(feature, "faces", None) or []:
         _add_shape(f)
-    for e in getattr(feature, "edges", None) or []:
-        _add_shape(e)
+    if not indices:
+        for e in getattr(feature, "edges", None) or []:
+            _add_shape(e)
 
     # Fallback: inspect feature.geometry dict values for TopoDS_Shape references
     if not indices:
