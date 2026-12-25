@@ -19,8 +19,23 @@
 - [x] `pages/SmartViewPage/FeatureDetailDrawer.tsx` & `index.tsx`: `mm | in` toggle, bottom HUD (`Edges`, `Section`, `Measure`, `Stock`), Canvas Live HUD card, multi-select highlight orchestration
 
 ## Phase 4–5: Test, Build, Deploy & Verify Live
-- [x] Extend `designs/test_smart_view.py`, run `py_compile`, Django tests, `tsc --noEmit` on touched files, `npm run build`, commit & push
-- [ ] Deploy EC2 `web`/`celery` & Amplify `dist.zip`, backfill `c50cc956-b323-4b73-b478-0a06864187ca`, verify live HTTPS & S3 v2 edge parity
+- [x] Extend `designs/test_smart_view.py`, run `py_compile`, Django tests, `tsc --noEmit` on touched files, `npm run build`, commit & push (`8dbc92d`)
+- [x] Deploy EC2 `web`/`celery` (`775736f` / `57b7f43`) & Amplify `dist.zip` (Job 6 `SUCCEED`), backfill `c50cc956-b323-4b73-b478-0a06864187ca`, verify live HTTPS & S3 v2 edge parity
+
+## Review (Tier 1 Smart View Quick Wins)
+- **Local Verification:** `py_compile` OK on all 9 modified Python files. Django suites (`designs.test_smart_view` + 4 audit suites): **30/30 OK** (`8.888s`, plus `11/11 OK` after Quote FK regression test). `npx tsc --noEmit`: **ZERO** errors in `pages/SmartViewPage/*`. `VITE_API_BASE_URL="" npm run build`: exit 0 (`10.31s`, `dist.zip`: `839,358` B).
+- **Bugs Caught & Fixed Live:**
+  - `designs/feature_mesh.py` (`775736f`): `edge_face_map.FindFromKey(edge_idx)` → `FindFromIndex(edge_idx)` for integer lookup in OCC 7.7.1.
+  - `designs/views.py` & `quotes/pricing.py` (`57b7f43`): `Quote.manufacturer` is a `User` FK, not a `Manufacturer` profile; fixed profile resolution and added safe guard in `simulate_quote_what_if()`.
+- **Live STEP Backfill (`c50cc956-b323-4b73-b478-0a06864187ca`, `Aluminum 6061`):**
+  - Mesh + Edges: `1.580s` FBM, `0.508s` export → **35/35 features**, **10,938 triangles** (`_view.stl` == `_features.json` v2), **5,283 B-Rep edge segments** (`198,807` B JSON).
+  - Stock & Setups: **Round Bar** `Ø36.0 × 96.0 mm`, part vol `13.28 cm³`, cut vol `84.44 cm³`, **Buy-to-Fly `7.36×`**, mass `35.9 g` / `263.8 g`. **4 setups** (`Spindle / Turning`, `Milling (+Z Top)`, `Milling (+Y Back)`, `Milling (+X Right)`).
+  - DFM Traps: **8 warnings** with `code` & `metric_label` (`undercuts`, `multi_setup_access`, `sharp_internal_corner`, `small_hole_diameter` `Min Ø1.74mm`, `deep_cut_cavity` `Max Ratio 4.3x`, `threaded_features` `M18.0x1.18`, `geom_risk_0`, `taper_or_conical` `4 taper(s)`).
+  - Preserved `status='quoted'` and existing quote (`$1,758.60`).
+- **Live HTTPS Verification (`https://main.d1gjel9uwtkr4.amplifyapp.com`):**
+  - Both `test_customer@quotanic.com` and `test_mfg@quotanic.com`: `fbm-analysis` `200 OK` (4 setups, Round Bar, 8 warnings); `simulate-quote` `200 OK` (baseline `$855.41` / `17d` / `delta=-903.19` vs. rush Titanium `±0.025mm` Anodize III `$2,147.68` / `8d`, 6 qty breaks).
+  - S3 presigned URLs (`Origin: Amplify`): `_features.json` `200` v2 (`ACAO: *`, `5,283` edge segments, `35` features, `10,938` tris), `_view.stl` `200` (`10,938` tris), `_thumb.png` `200` (`image/png`, valid PNG).
+  - Amplify bundle (Job 6 `SUCCEED`): `index.html` → `/assets/index-BatBm3rI.js` → `/assets/index-BfA79tPD.js` (`97,584` B, contains `WHAT-IF QUOTE SIMULATOR`, `Section`, `Stock`, `MACHINING SETUPS`).
 
 ---
 
