@@ -784,22 +784,24 @@ class DesignSimulateQuoteView(APIView):
             manufacturer = getattr(request.user, 'manufacturer_profile', None)
             if manufacturer is None:
                 manufacturer = Manufacturer.objects.filter(user=request.user).first()
-            if manufacturer is not None:
-                q = Quote.objects.filter(design=design, manufacturer=manufacturer).order_by('-created_at').first()
-                if q and q.price_usd is not None:
-                    baseline_quote_usd = float(q.price_usd)
+            q = Quote.objects.filter(design=design, manufacturer=request.user).order_by('-created_at').first()
+            if q and q.price_usd is not None:
+                baseline_quote_usd = float(q.price_usd)
         else:
             mfg_id = data.get('manufacturer_id')
             if mfg_id:
-                manufacturer = Manufacturer.objects.filter(pk=mfg_id).first()
+                manufacturer = Manufacturer.objects.filter(pk=mfg_id).first() or Manufacturer.objects.filter(user_id=mfg_id).first()
             latest_q = (
-                Quote.objects.filter(design=design, manufacturer=manufacturer).order_by('-created_at').first()
+                Quote.objects.filter(design=design, manufacturer=manufacturer.user).order_by('-created_at').first()
                 if manufacturer is not None
                 else Quote.objects.filter(design=design).select_related('manufacturer').order_by('-created_at').first()
             )
             if latest_q is not None:
                 if manufacturer is None:
-                    manufacturer = latest_q.manufacturer
+                    manufacturer = (
+                        getattr(latest_q.manufacturer, 'manufacturer_profile', None)
+                        or Manufacturer.objects.filter(user=latest_q.manufacturer).first()
+                    )
                 if latest_q.price_usd is not None:
                     baseline_quote_usd = float(latest_q.price_usd)
 

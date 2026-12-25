@@ -530,9 +530,27 @@ class Tier1SmartViewTests(TestCase):
         self.assertEqual(self.client.post(url, {"quantity": 0}, format="json").status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(self.client.post(url, {"lead_time_tier": "invalid"}, format="json").status_code, status.HTTP_400_BAD_REQUEST)
 
+        # Create a real Quote (manufacturer FK is User) to cover baseline resolution
+        from decimal import Decimal
+        from accounts.models import Manufacturer
+        from quotes.models import Quote
+
+        Manufacturer.objects.create(
+            user=self.mfg,
+            capabilities={"pricing_factors": {"machining": {"setup_fee_usd": 90.0}}},
+        )
+        Quote.objects.create(
+            design=self.design,
+            manufacturer=self.mfg,
+            price_usd=Decimal("500.00"),
+            estimated_lead_time_days=10,
+        )
+
         # Baseline simulation (customer)
         base_res = self.client.post(url, {"material": "Aluminum 6061", "quantity": 1, "tolerances": "±0.125 mm", "surface_finish": "As Machined", "lead_time_tier": "standard"}, format="json")
         self.assertEqual(base_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(base_res.data["baseline_quote_usd"], 500.0)
+        self.assertIsNotNone(base_res.data["delta_usd"])
         base_total = base_res.data["total_price_usd"]
         self.assertGreater(len(base_res.data["quantity_breaks"]), 4)
 

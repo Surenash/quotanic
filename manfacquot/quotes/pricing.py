@@ -535,11 +535,15 @@ def simulate_quote_what_if(
     Never mutates Design or Quote rows.
     """
     geom = design.geometric_data or {}
-    caps = (manufacturer.capabilities or {}) if manufacturer is not None else {}
+    mfg_profile = manufacturer
+    if mfg_profile is not None and not hasattr(mfg_profile, 'capabilities'):
+        mfg_profile = getattr(mfg_profile, 'manufacturer_profile', None)
+    caps = (getattr(mfg_profile, 'capabilities', None) or {}) if mfg_profile is not None else {}
     pf = caps.get('pricing_factors', {}) or {}
     mfg_name = (
-        getattr(manufacturer, 'company_name', None)
-        or (getattr(getattr(manufacturer, 'user', None), 'email', None))
+        getattr(mfg_profile, 'company_name', None)
+        or (getattr(getattr(mfg_profile, 'user', None), 'email', None))
+        or getattr(manufacturer, 'email', None)
         or "Standard CNC Shop Estimate"
     )
 
