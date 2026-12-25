@@ -91,6 +91,110 @@ def _resolve_feature_face_indices(feature, face_map, edge_face_map, topabs_face,
     return indices
 
 
+def _extract_brep_edge_segments(
+    edge_face_map,
+    face_map,
+    BRep_Tool,
+    TopLoc_Location,
+    topods,
+    max_segments: int = 25000,
+) -> List[float]:
+    """
+    Extract crisp B-Rep edge polylines as flat [x0,y0,z0,x1,y1,z1,...] segments.
+    Skips degenerated and closed seam edges so cylindrical surfaces look clean.
+    """
+    segments: List[float] = []
+    max_floats = max_segments * 6
+
+    try:
+        num_edges = edge_face_map.Extent()
+        for edge_idx in range(1, num_edges + 1):
+            if len(segments) >= max_floats:
+                break
+            edge = topods.Edge(edge_face_map.FindKey(edge_idx))
+            try:
+                if BRep_Tool.Degenerated(edge):
+                    continue
+            except Exception:
+                continue
+
+            unique_faces = []
+            seen_face_ids = set()
+            for adj in _iter_occ_shape_list(edge_face_map.FindFromKey(edge_idx)):
+                f_id = face_map.FindIndex(adj)
+                if f_id > 0 and f_id not in seen_face_ids:
+                    seen_face_ids.add(f_id)
+                    unique_faces.append(topods.Face(adj))
+
+            if not unique_faces:
+                continue
+
+            # Skip closed cylindrical/toroidal seam edges (1 unique adjacent face)
+            if len(unique_faces) == 1:
+                try:
+                    if BRep_Tool.IsClosed(edge, unique_faces[0]):
+                        continue
+                except Exception:
+                    pass
+
+            pts: List[Tuple[float, float, float]] = []
+            adj_face = unique_faces[0]
+            try:
+                loc = TopLoc_Location()
+                tri = BRep_Tool.Triangulation(adj_face, loc)
+                if tri is not None:
+                    poly = BRep_Tool.PolygonOnTriangulation(edge, tri, loc)
+                    if poly is not None and poly.NbNodes() >= 2:
+                        has_trsf = not loc.IsIdentity()
+                        trsf = loc.Transformation() if has_trsf else None
+                        nodes = poly.Nodes()
+                        for i in range(nodes.Lower(), nodes.Upper() + 1):
+                            node_id = nodes.Value(i)
+                            p = tri.Node(node_id)
+                            if has_trsf:
+                                p = p.Transformed(trsf)
+                            pts.append((p.X(), p.Y(), p.Z()))
+            except Exception:
+                pts = []
+
+            if len(pts) < 2:
+                try:
+                    loc3 = TopLoc_Location()
+                    poly3d = BRep_Tool.Polygon3D(edge, loc3)
+                    if poly3d is not None and poly3d.NbNodes() >= 2:
+                        has_trsf = not loc3.IsIdentity()
+                        trsf = loc3.Transformation() if has_trsf else None
+                        nodes = poly3d.Nodes()
+                        for i in range(nodes.Lower(), nodes.Upper() + 1):
+                            p = nodes.Value(i)
+                            if has_trsf:
+                                p = p.Transformed(trsf)
+                            pts.append((p.X(), p.Y(), p.Z()))
+                except Exception:
+                    pts = []
+
+            if len(pts) < 2:
+                continue
+
+            for i in range(len(pts) - 1):
+                if len(segments) >= max_floats:
+                    break
+                x0, y0, z0 = pts[i]
+                x1, y1, z1 = pts[i + 1]
+                dx, dy, dz = x1 - x0, y1 - y0, z1 - z0
+                if dx * dx + dy * dy + dz * dz < 1e-8:
+                    continue
+                segments.extend((
+                    round(x0, 3), round(y0, 3), round(z0, 3),
+                    round(x1, 3), round(y1, 3), round(z1, 3),
+                ))
+    except Exception as exc:
+        logger.warning(f"B-Rep edge extraction failed (continuing without edges): {exc}")
+        return []
+
+    return segments
+
+
 def export_feature_mapped_stl(
     shape,
     raw_features: Optional[List],
@@ -102,8 +206,9 @@ def export_feature_mapped_stl(
     """
     Tessellate `shape` face-by-face into binary STL and write a JSON feature map.
 
-    Returns {"total_triangles": int, "mapped_features": int} on success, or None
-    if pythonocc-core is unavailable or tessellation produced zero triangles.
+    Returns {"total_triangles": int, "mapped_features": int, "edge_segments": int}
+    on success, or None if pythonocc-core is unavailable or tessellation produced
+    zero triangles.
     """
     try:
         from OCC.Core.BRep import BRep_Tool
@@ -291,15 +396,22 @@ def export_feature_mapped_stl(
                 "tri_count": tri_count,
             }
 
+        edge_segments = _extract_brep_edge_segments(
+            edge_face_map, face_map, BRep_Tool, TopLoc_Location, topods
+        )
+        edge_segment_count = len(edge_segments) // 6
+
         part_bbox = [
             round(part_min[0], 3), round(part_min[1], 3), round(part_min[2], 3),
             round(part_max[0], 3), round(part_max[1], 3), round(part_max[2], 3),
         ]
         payload = {
-            "version": 1,
+            "version": 2,
             "total_triangles": total_tris,
             "part_bbox": part_bbox,
             "features": features_map,
+            "edges": edge_segments,
+            "edge_segment_count": edge_segment_count,
         }
 
         os.makedirs(os.path.dirname(os.path.abspath(feature_map_output_path)), exist_ok=True)
@@ -308,9 +420,14 @@ def export_feature_mapped_stl(
 
         logger.info(
             f"Feature-mapped STL exported: {total_tris} triangles, "
-            f"{len(features_map)}/{len(raw_features or [])} features mapped."
+            f"{len(features_map)}/{len(raw_features or [])} features mapped, "
+            f"{edge_segment_count} edge segments."
         )
-        return {"total_triangles": total_tris, "mapped_features": len(features_map)}
+        return {
+            "total_triangles": total_tris,
+            "mapped_features": len(features_map),
+            "edge_segments": edge_segment_count,
+        }
 
     except Exception as exc:
         logger.error(f"Feature-mapped STL export failed: {exc}", exc_info=True)

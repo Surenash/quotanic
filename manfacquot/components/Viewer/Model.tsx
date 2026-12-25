@@ -1,10 +1,17 @@
 import React, { useEffect, useMemo, useRef } from 'react';
 import { useLoader, useFrame } from '@react-three/fiber';
-import { Center, useGLTF } from '@react-three/drei';
+import { Center, useGLTF, Html, Line } from '@react-three/drei';
 import * as THREE from 'three';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader';
-import { FeatureMeshMap, SupportedExtensions, ViewerColorMode } from '../../types/types';
+import {
+  FeatureMeshMap,
+  SupportedExtensions,
+  ViewerColorMode,
+  UnitSystem,
+  MeasurementItem,
+  MeasurementPoint,
+} from '../../types/types';
 
 interface ModelComponentProps {
   url: string;
@@ -19,6 +26,14 @@ interface ModelComponentProps {
   xrayMode?: boolean;
   onFeatureClick?: (featureId: number | null) => void;
   onFeatureHover?: (featureId: number | null) => void;
+  showEdges?: boolean;
+  clippingPlanes?: THREE.Plane[];
+  measureMode?: boolean;
+  measurements?: MeasurementItem[];
+  pendingMeasurePoint?: MeasurementPoint | null;
+  onMeasurePointClick?: (point: MeasurementPoint) => void;
+  onRemoveMeasurement?: (id: string) => void;
+  unitSystem?: UnitSystem;
 }
 
 const disposeObject3D = (root: THREE.Object3D | null | undefined) => {
@@ -153,6 +168,14 @@ const STLModel: React.FC<ModelComponentProps> = ({
   xrayMode = false,
   onFeatureClick,
   onFeatureHover,
+  showEdges = false,
+  clippingPlanes = [],
+  measureMode = false,
+  measurements = [],
+  pendingMeasurePoint = null,
+  onMeasurePointClick,
+  onRemoveMeasurement,
+  unitSystem = 'mm',
 }) => {
   const loadedGeometry = useLoader(STLLoader, url, (loader) => {
     loader.setCrossOrigin('anonymous');
@@ -164,8 +187,18 @@ const STLModel: React.FC<ModelComponentProps> = ({
     if (!cloned.getAttribute('normal')) {
       cloned.computeVertexNormals();
     }
+    cloned.computeBoundingBox();
     return cloned;
   }, [loadedGeometry]);
+
+  const pinRadius = useMemo(() => {
+    const box = baseGeometry.boundingBox;
+    if (!box) return 0.7;
+    const sz = new THREE.Vector3();
+    box.getSize(sz);
+    const diag = sz.length();
+    return Math.min(Math.max(diag * 0.0085, 0.35), 2.5);
+  }, [baseGeometry]);
 
   const materialRef = useRef<THREE.MeshStandardMaterial>(null);
   const pointerDownPos = useRef<{ x: number; y: number } | null>(null);
@@ -303,6 +336,25 @@ const STLModel: React.FC<ModelComponentProps> = ({
     };
   }, [hoverGeometry]);
 
+  // Crisp B-Rep edge overlay geometry (prefer exact OCC edges from v2 sidecar, fallback to EdgesGeometry)
+  const edgeGeometry = useMemo(() => {
+    if (!showEdges) return null;
+    if (featureMap?.edges && featureMap.edges.length >= 6) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(featureMap.edges, 3));
+      return geo;
+    }
+    return new THREE.EdgesGeometry(baseGeometry, 24);
+  }, [showEdges, featureMap, baseGeometry]);
+
+  useEffect(() => {
+    return () => {
+      edgeGeometry?.dispose();
+    };
+  }, [edgeGeometry]);
+
+  const hasClipping = clippingPlanes.length > 0;
+
   useEffect(() => {
     if (materialRef.current) {
       materialRef.current.wireframe = viewportMode === 'wireframe';
@@ -310,6 +362,8 @@ const STLModel: React.FC<ModelComponentProps> = ({
       materialRef.current.opacity = xrayMode ? 0.22 : 1.0;
       materialRef.current.depthWrite = !xrayMode;
       materialRef.current.vertexColors = hasVertexColors;
+      materialRef.current.clippingPlanes = clippingPlanes;
+      materialRef.current.side = xrayMode || hasClipping ? THREE.DoubleSide : THREE.FrontSide;
       materialRef.current.color.set(
         materialOverride.isOverride
           ? materialOverride.color
@@ -319,19 +373,27 @@ const STLModel: React.FC<ModelComponentProps> = ({
       );
       materialRef.current.needsUpdate = true;
     }
-  }, [viewportMode, xrayMode, hasVertexColors, materialOverride.isOverride, materialOverride.color]);
+  }, [viewportMode, xrayMode, hasVertexColors, materialOverride.isOverride, materialOverride.color, clippingPlanes, hasClipping]);
 
   const handlePointerDown = (e: any) => {
     pointerDownPos.current = { x: e.clientX, y: e.clientY };
   };
 
   const handleClick = (e: any) => {
-    if (!onFeatureClick || !featureMap) return;
     if (pointerDownPos.current) {
       const dx = e.clientX - pointerDownPos.current.x;
       const dy = e.clientY - pointerDownPos.current.y;
       if (Math.hypot(dx, dy) > 5) return; // Ignore orbit drags
     }
+
+    if (measureMode && onMeasurePointClick) {
+      e.stopPropagation();
+      const localPt = e.object.worldToLocal(e.point.clone());
+      onMeasurePointClick([localPt.x, localPt.y, localPt.z]);
+      return;
+    }
+
+    if (!onFeatureClick || !featureMap) return;
     e.stopPropagation();
     const faceIdx = e.faceIndex;
     if (typeof faceIdx === 'number' && faceIdx >= 0 && faceIdx < triToFeatureId.length) {
@@ -343,6 +405,10 @@ const STLModel: React.FC<ModelComponentProps> = ({
   };
 
   const handlePointerMove = (e: any) => {
+    if (measureMode) {
+      document.body.style.cursor = 'crosshair';
+      return;
+    }
     if (!onFeatureHover || !featureMap) return;
     e.stopPropagation();
     const faceIdx = e.faceIndex;
@@ -366,6 +432,9 @@ const STLModel: React.FC<ModelComponentProps> = ({
     document.body.style.cursor = 'auto';
   };
 
+  const formatDist = (mm: number) =>
+    unitSystem === 'in' ? `${(mm / 25.4).toFixed(3)} in` : `${mm.toFixed(2)} mm`;
+
   return (
     <group>
       <mesh
@@ -386,9 +455,22 @@ const STLModel: React.FC<ModelComponentProps> = ({
           transparent={xrayMode}
           opacity={xrayMode ? 0.22 : 1.0}
           depthWrite={!xrayMode}
-          side={xrayMode ? THREE.DoubleSide : THREE.FrontSide}
+          clippingPlanes={clippingPlanes}
+          side={xrayMode || hasClipping ? THREE.DoubleSide : THREE.FrontSide}
         />
       </mesh>
+
+      {/* Crisp B-Rep edge / silhouette overlay */}
+      {showEdges && edgeGeometry && (
+        <lineSegments geometry={edgeGeometry} raycast={() => null} renderOrder={1}>
+          <lineBasicMaterial
+            color={xrayMode ? '#cbd5e1' : '#0f172a'}
+            transparent
+            opacity={xrayMode ? 0.65 : 0.52}
+            clippingPlanes={clippingPlanes}
+          />
+        </lineSegments>
+      )}
 
       {hoverGeometry && (
         <mesh geometry={hoverGeometry} renderOrder={2} raycast={() => null}>
@@ -401,6 +483,7 @@ const STLModel: React.FC<ModelComponentProps> = ({
             polygonOffset
             polygonOffsetFactor={-1}
             polygonOffsetUnits={-1}
+            clippingPlanes={clippingPlanes}
             side={THREE.DoubleSide}
           />
         </mesh>
@@ -417,10 +500,89 @@ const STLModel: React.FC<ModelComponentProps> = ({
             polygonOffset
             polygonOffsetFactor={-2}
             polygonOffsetUnits={-2}
+            clippingPlanes={clippingPlanes}
             side={THREE.DoubleSide}
           />
         </mesh>
       )}
+
+      {/* Pending 3D Measurement Endpoint */}
+      {pendingMeasurePoint && (
+        <mesh position={pendingMeasurePoint} raycast={() => null} renderOrder={10}>
+          <sphereGeometry args={[pinRadius * 1.15, 16, 16]} />
+          <meshBasicMaterial color="#10b981" depthTest={false} />
+        </mesh>
+      )}
+
+      {/* Completed 3D Measurements */}
+      {measurements.map((m) => {
+        const mid: [number, number, number] = [
+          (m.p1[0] + m.p2[0]) * 0.5,
+          (m.p1[1] + m.p2[1]) * 0.5,
+          (m.p1[2] + m.p2[2]) * 0.5,
+        ];
+        return (
+          <group key={m.id}>
+            <mesh position={m.p1} raycast={() => null} renderOrder={10}>
+              <sphereGeometry args={[pinRadius, 14, 14]} />
+              <meshBasicMaterial color="#10b981" depthTest={false} />
+            </mesh>
+            <mesh position={m.p2} raycast={() => null} renderOrder={10}>
+              <sphereGeometry args={[pinRadius, 14, 14]} />
+              <meshBasicMaterial color="#10b981" depthTest={false} />
+            </mesh>
+            <Line
+              points={[m.p1, m.p2]}
+              color="#10b981"
+              lineWidth={2}
+              depthTest={false}
+              renderOrder={11}
+            />
+            <Html position={mid} center>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  background: 'rgba(6, 78, 59, 0.92)',
+                  border: '1px solid rgba(16, 185, 129, 0.6)',
+                  borderRadius: '999px',
+                  padding: '2px 7px',
+                  color: '#d1fae5',
+                  fontSize: '10px',
+                  fontWeight: 700,
+                  whiteSpace: 'nowrap',
+                  fontFamily: 'Inter, system-ui, sans-serif',
+                  boxShadow: '0 2px 8px rgba(0,0,0,0.45)',
+                }}
+              >
+                <span>{formatDist(m.distanceMm)}</span>
+                {onRemoveMeasurement && (
+                  <button
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      onRemoveMeasurement(m.id);
+                    }}
+                    title="Remove measurement"
+                    style={{
+                      background: 'transparent',
+                      border: 'none',
+                      color: '#6ee7b7',
+                      cursor: 'pointer',
+                      padding: 0,
+                      lineHeight: 1,
+                      fontSize: '12px',
+                      fontWeight: 700,
+                    }}
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+            </Html>
+          </group>
+        );
+      })}
     </group>
   );
 };
@@ -470,6 +632,14 @@ interface ModelProps {
   xrayMode?: boolean;
   onFeatureClick?: (featureId: number | null) => void;
   onFeatureHover?: (featureId: number | null) => void;
+  showEdges?: boolean;
+  clippingPlanes?: THREE.Plane[];
+  measureMode?: boolean;
+  measurements?: MeasurementItem[];
+  pendingMeasurePoint?: MeasurementPoint | null;
+  onMeasurePointClick?: (point: MeasurementPoint) => void;
+  onRemoveMeasurement?: (id: string) => void;
+  unitSystem?: UnitSystem;
 }
 
 const Model: React.FC<ModelProps> = ({
@@ -488,6 +658,14 @@ const Model: React.FC<ModelProps> = ({
   xrayMode,
   onFeatureClick,
   onFeatureHover,
+  showEdges,
+  clippingPlanes,
+  measureMode,
+  measurements,
+  pendingMeasurePoint,
+  onMeasurePointClick,
+  onRemoveMeasurement,
+  unitSystem,
 }) => {
   const groupRef = useRef<THREE.Group>(null);
 
@@ -546,6 +724,14 @@ const Model: React.FC<ModelProps> = ({
       xrayMode,
       onFeatureClick,
       onFeatureHover,
+      showEdges,
+      clippingPlanes,
+      measureMode,
+      measurements,
+      pendingMeasurePoint,
+      onMeasurePointClick,
+      onRemoveMeasurement,
+      unitSystem,
     };
     const cleanExt = String(fileExtension || '').split('?')[0].split('#')[0].toLowerCase();
     switch (cleanExt) {

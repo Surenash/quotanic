@@ -737,4 +737,84 @@ class FBMManufacturingIntelligenceView(APIView):
         }, status=status.HTTP_200_OK)
 
 
+class DesignSimulateQuoteView(APIView):
+    """
+    POST /api/designs/{id}/simulate-quote/
+    Read-only interactive What-If quote simulator for Smart View.
+    """
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, id, *args, **kwargs):
+        design = get_object_or_404(Design, id=id)
+        if not _can_read_fbm_design(request.user, design):
+            return Response(
+                {"error": "You do not have permission to simulate quotes for this design."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        data = request.data if isinstance(request.data, dict) else {}
+
+        # Validate quantity
+        quantity = None
+        if data.get('quantity') is not None:
+            try:
+                quantity = int(data.get('quantity'))
+            except (TypeError, ValueError):
+                return Response({"error": "quantity must be an integer."}, status=status.HTTP_400_BAD_REQUEST)
+            if quantity < 1 or quantity > 100000:
+                return Response({"error": "quantity must be between 1 and 100000."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Validate lead_time_tier
+        lead_time_tier = str(data.get('lead_time_tier') or 'standard').strip().lower()
+        if lead_time_tier not in ('standard', 'expedited', 'rush'):
+            return Response(
+                {"error": "lead_time_tier must be one of: standard, expedited, rush."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Resolve manufacturer & baseline quote (read-only)
+        from accounts.models import Manufacturer
+        from quotes.models import Quote
+        from quotes.pricing import simulate_quote_what_if
+
+        manufacturer = None
+        baseline_quote_usd = None
+
+        if getattr(request.user, 'role', None) == UserRole.MANUFACTURER:
+            manufacturer = getattr(request.user, 'manufacturer_profile', None)
+            if manufacturer is None:
+                manufacturer = Manufacturer.objects.filter(user=request.user).first()
+            if manufacturer is not None:
+                q = Quote.objects.filter(design=design, manufacturer=manufacturer).order_by('-created_at').first()
+                if q and q.price_usd is not None:
+                    baseline_quote_usd = float(q.price_usd)
+        else:
+            mfg_id = data.get('manufacturer_id')
+            if mfg_id:
+                manufacturer = Manufacturer.objects.filter(pk=mfg_id).first()
+            latest_q = (
+                Quote.objects.filter(design=design, manufacturer=manufacturer).order_by('-created_at').first()
+                if manufacturer is not None
+                else Quote.objects.filter(design=design).select_related('manufacturer').order_by('-created_at').first()
+            )
+            if latest_q is not None:
+                if manufacturer is None:
+                    manufacturer = latest_q.manufacturer
+                if latest_q.price_usd is not None:
+                    baseline_quote_usd = float(latest_q.price_usd)
+
+        result = simulate_quote_what_if(
+            design,
+            manufacturer=manufacturer,
+            material=data.get('material') or None,
+            quantity=quantity,
+            tolerances=data.get('tolerances'),
+            surface_finish=data.get('surface_finish'),
+            lead_time_tier=lead_time_tier,
+            baseline_quote_usd=baseline_quote_usd,
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
+
+
 

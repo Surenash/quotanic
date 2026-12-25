@@ -7,6 +7,11 @@ import {
   Box,
   Crosshair,
   Eye,
+  Package,
+  PenTool,
+  Ruler,
+  Scissors,
+  Trash2,
   X,
 } from 'lucide-react';
 import { api, resolveMediaUrl } from '../../utils/api';
@@ -17,7 +22,11 @@ import CtaButton from '../../components/CtaButton';
 import {
   CameraFocusTarget,
   FeatureMeshMap,
+  MeasurementItem,
+  MeasurementPoint,
+  SectionPlaneState,
   SupportedExtensions,
+  UnitSystem,
   ViewPreset,
   ViewerColorMode,
 } from '../../types/types';
@@ -33,6 +42,12 @@ import {
   CATEGORY_MAP,
   classifyFeatureCategory,
   computeCombinedFocusTarget,
+  formatArea,
+  formatLength,
+  formatPrimaryDimension,
+  formatSurfaceAreaCm2,
+  formatVolumeCm3,
+  formatWeightG,
   getDifficultyColor,
 } from './featureUtils';
 import { LeftFeaturePanel } from './LeftFeaturePanel';
@@ -71,6 +86,20 @@ const SmartViewPage: React.FC = () => {
   const [view, setView] = useState<ViewPreset>(ViewPreset.ISO);
   const [isViewLocked, setIsViewLocked] = useState(false);
   const [focusTarget, setFocusTarget] = useState<CameraFocusTarget | null>(null);
+  // Tier 1 CAD tool state
+  const [unitSystem, setUnitSystem] = useState<UnitSystem>('mm');
+  const [showEdges, setShowEdges] = useState(true);
+  const [showStockBox, setShowStockBox] = useState(false);
+  const [sectionPlane, setSectionPlane] = useState<SectionPlaneState>({
+    enabled: false,
+    axis: 'z',
+    position: 0.5,
+    flipped: false,
+  });
+  const [measureMode, setMeasureMode] = useState(false);
+  const [measurements, setMeasurements] = useState<MeasurementItem[]>([]);
+  const [pendingMeasurePoint, setPendingMeasurePoint] = useState<MeasurementPoint | null>(null);
+  const [checkedFeatureIds, setCheckedFeatureIds] = useState<Set<number>>(new Set());
   const focusKeyRef = useRef(0);
   const latestRequestRef = useRef(0);
 
@@ -116,6 +145,11 @@ const SmartViewPage: React.FC = () => {
     setHoveredFeatureId(null);
     setFocusTarget(null);
     setFeatureMap(null);
+    setMeasureMode(false);
+    setMeasurements([]);
+    setPendingMeasurePoint(null);
+    setCheckedFeatureIds(new Set());
+    setSectionPlane((prev) => ({ ...prev, enabled: false }));
 
     try {
       const [designRes, fbmRes, intelRes, quotesRes] = await Promise.all([
@@ -193,6 +227,11 @@ const SmartViewPage: React.FC = () => {
     () => intelligence?.quality_planning?.critical_dimensions || [],
     [intelligence]
   );
+  const setupPlan = useMemo(
+    () => (Array.isArray(intelligence?.setup_plan) ? intelligence.setup_plan : []),
+    [intelligence]
+  );
+  const stockAnalysis = intelligence?.stock_analysis;
 
   const mappedFeatureIds = useMemo(() => {
     const s = new Set<number>();
@@ -222,15 +261,81 @@ const SmartViewPage: React.FC = () => {
   }, [features, difficultyByFeature]);
 
   const highlightedFeatureIds = useMemo(() => {
+    if (checkedFeatureIds.size > 0) {
+      return Array.from(checkedFeatureIds);
+    }
     if (!activeSelection) return [];
     if (activeSelection.kind === 'feature') return [activeSelection.featureId];
     return activeSelection.featureIds || [];
-  }, [activeSelection]);
+  }, [activeSelection, checkedFeatureIds]);
+
+  const activeSingleFeature = useMemo(() => {
+    if (activeSelection?.kind !== 'feature') return null;
+    return features.find((f) => f.feature_id === activeSelection.featureId) || null;
+  }, [activeSelection, features]);
 
   const hoveredFeature = useMemo(
     () => (hoveredFeatureId !== null ? features.find((f) => f.feature_id === hoveredFeatureId) || null : null),
     [hoveredFeatureId, features]
   );
+
+  const handleToggleFeatureCheck = useCallback((fid: number) => {
+    setCheckedFeatureIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(fid)) next.delete(fid);
+      else next.add(fid);
+      return next;
+    });
+  }, []);
+
+  const handleToggleFeatureSetCheck = useCallback((fids: number[]) => {
+    if (!fids.length) return;
+    setCheckedFeatureIds((prev) => {
+      const next = new Set(prev);
+      const allIn = fids.every((id) => next.has(id));
+      if (allIn) fids.forEach((id) => next.delete(id));
+      else fids.forEach((id) => next.add(id));
+      return next;
+    });
+  }, []);
+
+  const handleClearChecked = useCallback(() => {
+    setCheckedFeatureIds(new Set());
+  }, []);
+
+  const handleFocusChecked = useCallback(() => {
+    const ids = Array.from(checkedFeatureIds);
+    const target = computeCombinedFocusTarget(ids, featureMap, ++focusKeyRef.current);
+    if (target) {
+      setIsViewLocked(false);
+      setFocusTarget(target);
+    }
+  }, [checkedFeatureIds, featureMap]);
+
+  const handleMeasurePointClick = useCallback((pt: MeasurementPoint) => {
+    setPendingMeasurePoint((prev) => {
+      if (!prev) return pt;
+      const dx = pt[0] - prev[0];
+      const dy = pt[1] - prev[1];
+      const dz = pt[2] - prev[2];
+      const distanceMm = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      const item: MeasurementItem = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        p1: prev,
+        p2: pt,
+        distanceMm,
+        dx: Math.abs(dx),
+        dy: Math.abs(dy),
+        dz: Math.abs(dz),
+      };
+      setMeasurements((curr) => [...curr, item]);
+      return null;
+    });
+  }, []);
+
+  const handleRemoveMeasurement = useCallback((id: string) => {
+    setMeasurements((prev) => prev.filter((m) => m.id !== id));
+  }, []);
 
   const handleSelect = useCallback(
     (selection: ActiveSelection, shouldFocus = false) => {
@@ -285,7 +390,19 @@ const SmartViewPage: React.FC = () => {
       Number(fbmData?.complexity_score || 0.3) * 10
   );
   const estimatedMachiningHours = Number(fbmData?.fbm_summary?.estimated_machining_time_hours || 0);
-  const setupCount = Number(fbmData?.fbm_summary?.number_of_setups || 1);
+  const setupCount = Number(setupPlan.length || fbmData?.fbm_summary?.number_of_setups || 1);
+
+  const stockBoxMm: [number, number, number] | null = useMemo(() => {
+    const sb = stockAnalysis?.stock_bbox_mm;
+    if (Array.isArray(sb) && sb.length === 3 && sb[0] > 0 && sb[1] > 0 && sb[2] > 0) {
+      return [sb[0], sb[1], sb[2]];
+    }
+    return null;
+  }, [stockAnalysis]);
+
+  const partVolumeCm3 = Number(stockAnalysis?.part_volume_cm3 ?? fbmData?.volume_cm3 ?? design?.geometric_data?.volume_cm3 ?? 0);
+  const partAreaCm2 = Number(stockAnalysis?.surface_area_cm2 ?? fbmData?.surface_area_cm2 ?? design?.geometric_data?.surface_area_cm2 ?? 0);
+  const partWeightG = Number(stockAnalysis?.estimated_part_weight_g ?? intelligence?.material_analysis?.estimated_part_weight_g ?? 0);
 
   if (loading && !design) {
     return (
@@ -369,13 +486,48 @@ const SmartViewPage: React.FC = () => {
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexShrink: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexShrink: 0 }}>
           <div style={{ display: 'flex', gap: '10px', fontSize: '11px', color: '#94a3b8' }}>
             <span>{design?.material || '—'}</span>
             <span>•</span>
             <span>Qty {design?.quantity || 1}</span>
             <span>•</span>
             <span style={{ color: '#22d3ee', fontWeight: 700 }}>{(design?.status_display || design?.status || 'Unknown').toUpperCase()}</span>
+          </div>
+          <div style={{ width: '1px', height: '20px', backgroundColor: '#242736' }} />
+          {/* mm / in Unit Toggle Pill */}
+          <div
+            style={{
+              display: 'inline-flex',
+              backgroundColor: '#0b0d14',
+              border: '1px solid #242736',
+              borderRadius: '6px',
+              padding: '2px',
+            }}
+            title="Switch display units"
+          >
+            {(['mm', 'in'] as UnitSystem[]).map((u) => {
+              const active = unitSystem === u;
+              return (
+                <button
+                  key={u}
+                  type="button"
+                  onClick={() => setUnitSystem(u)}
+                  style={{
+                    padding: '2px 7px',
+                    borderRadius: '4px',
+                    border: 'none',
+                    backgroundColor: active ? '#06b6d4' : 'transparent',
+                    color: active ? '#04070e' : '#94a3b8',
+                    fontSize: '10px',
+                    fontWeight: 800,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {u}
+                </button>
+              );
+            })}
           </div>
           <div style={{ width: '1px', height: '20px', backgroundColor: '#242736' }} />
           <div style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '10px', color: '#94a3b8', fontWeight: 600 }}>
@@ -404,6 +556,14 @@ const SmartViewPage: React.FC = () => {
             quoteRequests={quoteRequests}
             internalDesigns={internalDesigns}
             customerDesigns={customerDesigns}
+            unitSystem={unitSystem}
+            setupPlan={setupPlan}
+            stockAnalysis={stockAnalysis}
+            checkedFeatureIds={checkedFeatureIds}
+            onToggleFeatureCheck={handleToggleFeatureCheck}
+            onToggleFeatureSetCheck={handleToggleFeatureSetCheck}
+            onClearChecked={handleClearChecked}
+            onFocusChecked={handleFocusChecked}
           />
         )}
 
@@ -442,9 +602,20 @@ const SmartViewPage: React.FC = () => {
                   focusTarget={focusTarget}
                   onFeatureClick={handleViewerClick}
                   onFeatureHover={setHoveredFeatureId}
+                  showEdges={showEdges}
+                  showViewCube={true}
+                  showStockBox={showStockBox}
+                  stockBoxMm={stockBoxMm}
+                  sectionPlane={sectionPlane}
+                  measureMode={measureMode}
+                  measurements={measurements}
+                  pendingMeasurePoint={pendingMeasurePoint}
+                  onMeasurePointClick={handleMeasurePointClick}
+                  onRemoveMeasurement={handleRemoveMeasurement}
+                  unitSystem={unitSystem}
                 >
                   {/* Top-Center Live Hover Badge */}
-                  {hoveredFeature && (
+                  {hoveredFeature && !measureMode && (
                     <div
                       style={{
                         position: 'absolute',
@@ -487,6 +658,60 @@ const SmartViewPage: React.FC = () => {
                     </div>
                   )}
 
+                  {/* Measure Mode Top Banner */}
+                  {measureMode && (
+                    <div
+                      style={{
+                        position: 'absolute',
+                        top: '58px',
+                        left: '50%',
+                        transform: 'translateX(-50%)',
+                        backgroundColor: 'rgba(6, 78, 59, 0.92)',
+                        border: '1px solid rgba(16, 185, 129, 0.6)',
+                        borderRadius: '99px',
+                        padding: '5px 12px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        fontSize: '11px',
+                        color: '#d1fae5',
+                        fontWeight: 600,
+                        zIndex: 26,
+                      }}
+                    >
+                      <Ruler size={12} color="#34d399" />
+                      <span>
+                        {pendingMeasurePoint
+                          ? 'Click second point on the 3D model to finish measurement'
+                          : 'Click first point on the 3D model to measure'}
+                      </span>
+                      {measurements.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMeasurements([]);
+                            setPendingMeasurePoint(null);
+                          }}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '3px',
+                            background: 'rgba(0,0,0,0.28)',
+                            border: '1px solid rgba(110,231,183,0.4)',
+                            color: '#a7f3d0',
+                            borderRadius: '99px',
+                            padding: '1px 7px',
+                            fontSize: '9.5px',
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <Trash2 size={9} /> Clear ({measurements.length})
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   {/* Missing Feature Map Info Banner */}
                   {!featureMap && !loading && (
                     <div
@@ -507,7 +732,174 @@ const SmartViewPage: React.FC = () => {
                     </div>
                   )}
 
-                  {/* Bottom Floating HUD: View Presets + Color Mode + X-Ray + Focus */}
+                  {/* Section Plane Floating Popover */}
+                  {sectionPlane.enabled && (
+                    <div
+                      style={{
+                        position: 'absolute',
+                        bottom: '60px',
+                        left: '50%',
+                        transform: 'translateX(-50%)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '8px',
+                        backgroundColor: 'rgba(13, 15, 23, 0.94)',
+                        backdropFilter: 'blur(10px)',
+                        border: '1px solid rgba(34,211,238,0.45)',
+                        borderRadius: '8px',
+                        padding: '6px 10px',
+                        zIndex: 26,
+                        fontSize: '10px',
+                        color: '#e2e8f0',
+                      }}
+                    >
+                      <span style={{ fontWeight: 800, color: '#22d3ee', fontSize: '9px' }}>SECTION</span>
+                      <div style={{ display: 'flex', gap: '2px' }}>
+                        {(['x', 'y', 'z'] as Array<'x' | 'y' | 'z'>).map((ax) => (
+                          <button
+                            key={ax}
+                            type="button"
+                            onClick={() => setSectionPlane((prev) => ({ ...prev, axis: ax }))}
+                            style={{
+                              padding: '2px 7px',
+                              borderRadius: '4px',
+                              border: 'none',
+                              backgroundColor: sectionPlane.axis === ax ? '#06b6d4' : '#1e2235',
+                              color: sectionPlane.axis === ax ? '#04070e' : '#94a3b8',
+                              fontSize: '9.5px',
+                              fontWeight: 800,
+                              cursor: 'pointer',
+                              textTransform: 'uppercase',
+                            }}
+                          >
+                            {ax}
+                          </button>
+                        ))}
+                      </div>
+                      <input
+                        type="range"
+                        min={0.02}
+                        max={0.98}
+                        step={0.01}
+                        value={sectionPlane.position}
+                        onChange={(e) =>
+                          setSectionPlane((prev) => ({ ...prev, position: parseFloat(e.target.value) }))
+                        }
+                        style={{ width: '120px', accentColor: '#06b6d4' }}
+                      />
+                      <span style={{ width: '30px', textAlign: 'right', color: '#94a3b8', fontWeight: 700 }}>
+                        {Math.round(sectionPlane.position * 100)}%
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSectionPlane((prev) => ({ ...prev, flipped: !prev.flipped }))}
+                        style={{
+                          padding: '2px 7px',
+                          borderRadius: '4px',
+                          border: '1px solid #334155',
+                          backgroundColor: sectionPlane.flipped ? 'rgba(34,211,238,0.18)' : '#1e2235',
+                          color: sectionPlane.flipped ? '#22d3ee' : '#cbd5e1',
+                          fontSize: '9.5px',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Flip
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSectionPlane((prev) => ({ ...prev, enabled: false }))}
+                        style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', display: 'flex', padding: '2px' }}
+                        title="Close section plane"
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Bottom-Right Canvas Live HUD (Selection + File/Stock Properties) */}
+                  <div
+                    style={{
+                      position: 'absolute',
+                      bottom: sectionPlane.enabled ? '106px' : '62px',
+                      right: '14px',
+                      width: '188px',
+                      backgroundColor: 'rgba(13, 15, 23, 0.84)',
+                      backdropFilter: 'blur(8px)',
+                      border: '1px solid #242736',
+                      borderRadius: '8px',
+                      padding: '8px 10px',
+                      fontSize: '9.5px',
+                      color: '#cbd5e1',
+                      zIndex: 18,
+                      pointerEvents: 'none',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '6px',
+                    }}
+                  >
+                    {(activeSingleFeature || checkedFeatureIds.size > 0) && (
+                      <div style={{ borderBottom: '1px solid #1e2235', paddingBottom: '5px' }}>
+                        <div style={{ fontSize: '8px', fontWeight: 800, color: '#facc15', letterSpacing: '0.6px', marginBottom: '2px' }}>
+                          SELECTION DATA
+                        </div>
+                        {checkedFeatureIds.size > 0 ? (
+                          <div style={{ color: '#f8fafc', fontWeight: 700 }}>
+                            {checkedFeatureIds.size} feature{checkedFeatureIds.size === 1 ? '' : 's'} checked
+                          </div>
+                        ) : activeSingleFeature ? (
+                          <>
+                            <div style={{ color: '#f8fafc', fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              {activeSingleFeature.feature_type} #{activeSingleFeature.feature_id}
+                            </div>
+                            <div style={{ color: '#94a3b8' }}>
+                              {formatPrimaryDimension(activeSingleFeature, unitSystem)}
+                            </div>
+                            {typeof activeSingleFeature.area === 'number' && activeSingleFeature.area > 0 && (
+                              <div style={{ color: '#94a3b8' }}>Area: {formatArea(activeSingleFeature.area, unitSystem)}</div>
+                            )}
+                          </>
+                        ) : null}
+                      </div>
+                    )}
+                    <div>
+                      <div style={{ fontSize: '8px', fontWeight: 800, color: '#38bdf8', letterSpacing: '0.6px', marginBottom: '2px' }}>
+                        PART PROPERTIES
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span style={{ color: '#64748b' }}>Vol</span>
+                        <span style={{ fontWeight: 600 }}>{partVolumeCm3 > 0 ? formatVolumeCm3(partVolumeCm3, unitSystem) : '—'}</span>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span style={{ color: '#64748b' }}>Area</span>
+                        <span style={{ fontWeight: 600 }}>{partAreaCm2 > 0 ? formatSurfaceAreaCm2(partAreaCm2, unitSystem) : '—'}</span>
+                      </div>
+                      {partWeightG > 0 && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                          <span style={{ color: '#64748b' }}>Mass</span>
+                          <span style={{ fontWeight: 600 }}>{formatWeightG(partWeightG, unitSystem)}</span>
+                        </div>
+                      )}
+                      {stockAnalysis && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                          <span style={{ color: '#64748b' }}>Buy/Fly</span>
+                          <span style={{ fontWeight: 700, color: '#7dd3fc' }}>{stockAnalysis.buy_to_fly_ratio.toFixed(2)}×</span>
+                        </div>
+                      )}
+                    </div>
+                    {colorMode === 'difficulty' && (
+                      <div style={{ borderTop: '1px solid #1e2235', paddingTop: '5px' }}>
+                        <div style={{ fontSize: '8px', fontWeight: 700, marginBottom: '3px', color: '#94a3b8' }}>DIFFICULTY HEATMAP</div>
+                        <div style={{ width: '100%', height: '6px', borderRadius: '99px', background: 'linear-gradient(to right, #22c55e, #eab308, #f97316, #ef4444)' }} />
+                        <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '2px', color: '#64748b', fontSize: '8px' }}>
+                          <span>Easy (1)</span>
+                          <span>Hard (10)</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Bottom Floating HUD: View Presets + Color Mode + Tier 1 CAD Tools */}
                   <div
                     style={{
                       position: 'absolute',
@@ -516,16 +908,16 @@ const SmartViewPage: React.FC = () => {
                       transform: 'translateX(-50%)',
                       display: 'flex',
                       alignItems: 'center',
-                      gap: '6px',
-                      backgroundColor: 'rgba(13, 15, 23, 0.9)',
+                      gap: '5px',
+                      backgroundColor: 'rgba(13, 15, 23, 0.92)',
                       backdropFilter: 'blur(10px)',
-                      padding: '6px 8px',
+                      padding: '5px 8px',
                       borderRadius: '10px',
                       border: '1px solid #2d3246',
                       zIndex: 25,
                       flexWrap: 'wrap',
                       justifyContent: 'center',
-                      maxWidth: '94%',
+                      maxWidth: '96%',
                     }}
                   >
                     {[
@@ -543,7 +935,7 @@ const SmartViewPage: React.FC = () => {
                           setIsViewLocked(true);
                         }}
                         style={{
-                          padding: '4px 8px',
+                          padding: '4px 7px',
                           borderRadius: '6px',
                           border: 'none',
                           backgroundColor: view === p.id && isViewLocked ? '#06b6d4' : 'transparent',
@@ -569,7 +961,7 @@ const SmartViewPage: React.FC = () => {
                         type="button"
                         onClick={() => setColorMode(m.id)}
                         style={{
-                          padding: '4px 8px',
+                          padding: '4px 7px',
                           borderRadius: '6px',
                           border: colorMode === m.id ? '1px solid #22d3ee' : '1px solid transparent',
                           backgroundColor: colorMode === m.id ? 'rgba(6,182,212,0.18)' : 'transparent',
@@ -587,10 +979,31 @@ const SmartViewPage: React.FC = () => {
 
                     <button
                       type="button"
+                      onClick={() => setShowEdges((v) => !v)}
+                      title="Toggle crisp B-Rep edge overlay"
+                      style={{
+                        padding: '4px 7px',
+                        borderRadius: '6px',
+                        border: showEdges ? '1px solid #64748b' : '1px solid transparent',
+                        backgroundColor: showEdges ? 'rgba(148,163,184,0.2)' : 'transparent',
+                        color: showEdges ? '#f8fafc' : '#94a3b8',
+                        fontSize: '10px',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '3px',
+                      }}
+                    >
+                      <PenTool size={11} /> Edges
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={() => setXrayMode((v) => !v)}
                       title="Toggle X-Ray mode to see internal features through solid walls"
                       style={{
-                        padding: '4px 8px',
+                        padding: '4px 7px',
                         borderRadius: '6px',
                         border: xrayMode ? '1px solid #a855f7' : '1px solid transparent',
                         backgroundColor: xrayMode ? 'rgba(168,85,247,0.22)' : 'transparent',
@@ -600,10 +1013,76 @@ const SmartViewPage: React.FC = () => {
                         cursor: 'pointer',
                         display: 'inline-flex',
                         alignItems: 'center',
-                        gap: '4px',
+                        gap: '3px',
                       }}
                     >
                       <Eye size={11} /> X-Ray
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setSectionPlane((prev) => ({ ...prev, enabled: !prev.enabled }))}
+                      title="Toggle X/Y/Z section clipping plane"
+                      style={{
+                        padding: '4px 7px',
+                        borderRadius: '6px',
+                        border: sectionPlane.enabled ? '1px solid #22d3ee' : '1px solid transparent',
+                        backgroundColor: sectionPlane.enabled ? 'rgba(34,211,238,0.2)' : 'transparent',
+                        color: sectionPlane.enabled ? '#67e8f9' : '#cbd5e1',
+                        fontSize: '10px',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '3px',
+                      }}
+                    >
+                      <Scissors size={11} /> Section
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMeasureMode((v) => !v);
+                        setPendingMeasurePoint(null);
+                      }}
+                      title="2-point 3D measurement tool"
+                      style={{
+                        padding: '4px 7px',
+                        borderRadius: '6px',
+                        border: measureMode ? '1px solid #10b981' : '1px solid transparent',
+                        backgroundColor: measureMode ? 'rgba(16,185,129,0.2)' : 'transparent',
+                        color: measureMode ? '#6ee7b7' : '#cbd5e1',
+                        fontSize: '10px',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '3px',
+                      }}
+                    >
+                      <Ruler size={11} /> Measure
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowStockBox((v) => !v)}
+                      title="Show recommended raw stock bounding box"
+                      style={{
+                        padding: '4px 7px',
+                        borderRadius: '6px',
+                        border: showStockBox ? '1px solid #38bdf8' : '1px solid transparent',
+                        backgroundColor: showStockBox ? 'rgba(56,189,248,0.2)' : 'transparent',
+                        color: showStockBox ? '#7dd3fc' : '#cbd5e1',
+                        fontSize: '10px',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '3px',
+                      }}
+                    >
+                      <Package size={11} /> Stock
                     </button>
 
                     {highlightedFeatureIds.length > 0 && (
@@ -622,7 +1101,7 @@ const SmartViewPage: React.FC = () => {
                             }
                           }}
                           style={{
-                            padding: '4px 8px',
+                            padding: '4px 7px',
                             borderRadius: '6px',
                             border: 'none',
                             backgroundColor: 'rgba(250,204,21,0.18)',
@@ -632,14 +1111,17 @@ const SmartViewPage: React.FC = () => {
                             cursor: 'pointer',
                             display: 'inline-flex',
                             alignItems: 'center',
-                            gap: '4px',
+                            gap: '3px',
                           }}
                         >
                           <Crosshair size={11} /> Focus
                         </button>
                         <button
                           type="button"
-                          onClick={() => setActiveSelection(null)}
+                          onClick={() => {
+                            setActiveSelection(null);
+                            setCheckedFeatureIds(new Set());
+                          }}
                           style={{
                             padding: '4px 6px',
                             borderRadius: '6px',
@@ -657,31 +1139,6 @@ const SmartViewPage: React.FC = () => {
                       </>
                     )}
                   </div>
-
-                  {/* Color Legend when Category or Difficulty Heatmap is active */}
-                  {colorMode === 'difficulty' && (
-                    <div
-                      style={{
-                        position: 'absolute',
-                        bottom: '62px',
-                        right: '14px',
-                        backgroundColor: 'rgba(13,15,23,0.9)',
-                        border: '1px solid #2d3246',
-                        borderRadius: '6px',
-                        padding: '6px 10px',
-                        fontSize: '9px',
-                        color: '#cbd5e1',
-                        zIndex: 20,
-                      }}
-                    >
-                      <div style={{ fontWeight: 700, marginBottom: '4px', color: '#94a3b8' }}>DIFFICULTY HEATMAP</div>
-                      <div style={{ width: '120px', height: '7px', borderRadius: '99px', background: 'linear-gradient(to right, #22c55e, #eab308, #f97316, #ef4444)' }} />
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '2px', color: '#64748b' }}>
-                        <span>Easy (1)</span>
-                        <span>Hard (10)</span>
-                      </div>
-                    </div>
-                  )}
                 </Viewer>
               </ErrorBoundary>
             ) : (
@@ -705,6 +1162,7 @@ const SmartViewPage: React.FC = () => {
             overallDifficultyScore={overallDifficultyScore}
             estimatedMachiningHours={estimatedMachiningHours}
             setupCount={setupCount}
+            unitSystem={unitSystem}
             onSelect={handleSelect}
           />
         </div>
@@ -716,6 +1174,8 @@ const SmartViewPage: React.FC = () => {
             intelligence={intelligence}
             quotes={quotes}
             initialQuoteId={initialQuoteId}
+            unitSystem={unitSystem}
+            stockAnalysis={stockAnalysis}
             formatPrice={formatPrice}
             onSelect={handleSelect}
           />

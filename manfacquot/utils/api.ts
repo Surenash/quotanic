@@ -284,6 +284,10 @@ export const api = {
         return this.request(`/designs/${designId}/quotes/`);
     },
 
+    simulateDesignQuote(designId: string, payload: Record<string, any>): Promise<any> {
+        return this.request(`/designs/${designId}/simulate-quote/`, { method: 'POST', body: payload });
+    },
+
     updateQuoteStatus(quoteId: string, status: string): Promise<any> {
         return this.request(`/quotes/${quoteId}/`, { method: 'PATCH', body: { status } });
     },

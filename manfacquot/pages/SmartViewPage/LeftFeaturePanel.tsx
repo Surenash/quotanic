@@ -12,6 +12,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { resolveMediaUrl } from '../../utils/api';
+import { UnitSystem } from '../../types/types';
 import {
   ActiveSelection,
   DFMWarning,
@@ -19,11 +20,14 @@ import {
   FBMOperation,
   FeatureCategoryId,
   FeatureDifficultyDetail,
+  SetupPlanItem,
+  StockAnalysis,
 } from './types';
 import {
   FEATURE_CATEGORIES,
   classifyFeatureCategory,
   formatPrimaryDimension,
+  formatVolumeCm3,
   getDifficultyColor,
 } from './featureUtils';
 
@@ -46,6 +50,14 @@ interface LeftFeaturePanelProps {
   quoteRequests: any[];
   internalDesigns: any[];
   customerDesigns: any[];
+  unitSystem: UnitSystem;
+  setupPlan: SetupPlanItem[];
+  stockAnalysis?: StockAnalysis;
+  checkedFeatureIds: Set<number>;
+  onToggleFeatureCheck: (fid: number) => void;
+  onToggleFeatureSetCheck: (fids: number[]) => void;
+  onClearChecked: () => void;
+  onFocusChecked: () => void;
 }
 
 export const LeftFeaturePanel: React.FC<LeftFeaturePanelProps> = ({
@@ -64,10 +76,19 @@ export const LeftFeaturePanel: React.FC<LeftFeaturePanelProps> = ({
   quoteRequests,
   internalDesigns,
   customerDesigns,
+  unitSystem,
+  setupPlan,
+  stockAnalysis,
+  checkedFeatureIds,
+  onToggleFeatureCheck,
+  onToggleFeatureSetCheck,
+  onClearChecked,
+  onFocusChecked,
 }) => {
   const [activeTab, setActiveTab] = useState<LeftTab>('features');
   const [searchQuery, setSearchQuery] = useState('');
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
+  const [setupsSectionOpen, setSetupsSectionOpen] = useState(true);
   const [expandedCategories, setExpandedCategories] = useState<Record<string, boolean>>({
     holes: true,
     pockets: true,
@@ -320,11 +341,151 @@ export const LeftFeaturePanel: React.FC<LeftFeaturePanelProps> = ({
         </div>
       )}
 
+      {/* Multi-Select Action Bar */}
+      {checkedFeatureIds.size > 0 && (
+        <div
+          style={{
+            padding: '6px 10px',
+            backgroundColor: 'rgba(250, 204, 21, 0.12)',
+            borderBottom: '1px solid rgba(250, 204, 21, 0.3)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '6px',
+            fontSize: '10px',
+            color: '#fef08a',
+            fontWeight: 700,
+          }}
+        >
+          <span>{checkedFeatureIds.size} feature{checkedFeatureIds.size === 1 ? '' : 's'} checked</span>
+          <div style={{ display: 'flex', gap: '4px' }}>
+            <button
+              type="button"
+              onClick={onFocusChecked}
+              style={{
+                padding: '2px 7px',
+                borderRadius: '4px',
+                border: '1px solid rgba(250,204,21,0.5)',
+                backgroundColor: 'rgba(250,204,21,0.2)',
+                color: '#fef08a',
+                fontSize: '9.5px',
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              Focus
+            </button>
+            <button
+              type="button"
+              onClick={onClearChecked}
+              style={{
+                padding: '2px 7px',
+                borderRadius: '4px',
+                border: '1px solid #334155',
+                backgroundColor: '#131622',
+                color: '#cbd5e1',
+                fontSize: '9.5px',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Scrollable Body */}
       <div style={{ flex: 1, overflowY: 'auto', padding: '10px' }} className="sv-scrollbar">
-        {/* --- FEATURES TAB (Categorized & Functional Tree) --- */}
+        {/* --- FEATURES TAB (Setups + Categorized & Functional Tree) --- */}
         {activeTab === 'features' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+            {/* Collapsible Machining Setups Section */}
+            {setupPlan.length > 0 && (
+              <div
+                style={{
+                  border: '1px solid rgba(6,182,212,0.32)',
+                  borderRadius: '8px',
+                  backgroundColor: '#101624',
+                  overflow: 'hidden',
+                }}
+              >
+                <div
+                  onClick={() => setSetupsSectionOpen((p) => !p)}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: '7px 9px',
+                    cursor: 'pointer',
+                    backgroundColor: 'rgba(6,182,212,0.08)',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '9.5px', fontWeight: 800, color: '#22d3ee', letterSpacing: '0.5px' }}>
+                    {setupsSectionOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                    MACHINING SETUPS ({setupPlan.length})
+                  </div>
+                  {stockAnalysis && (
+                    <span style={{ fontSize: '9px', fontWeight: 700, color: '#bae6fd' }}>
+                      Cut: {formatVolumeCm3(stockAnalysis.total_cut_volume_cm3, unitSystem)}
+                    </span>
+                  )}
+                </div>
+                {setupsSectionOpen && (
+                  <div style={{ borderTop: '1px solid rgba(6,182,212,0.18)', display: 'flex', flexDirection: 'column' }}>
+                    {setupPlan.map((s) => {
+                      const fids = s.feature_ids || [];
+                      const allChecked = fids.length > 0 && fids.every((id) => checkedFeatureIds.has(id));
+                      const someChecked = fids.some((id) => checkedFeatureIds.has(id));
+                      const isActive =
+                        activeSelection?.kind === 'setup' && activeSelection.setup.setup_id === s.setup_id;
+                      return (
+                        <div
+                          key={s.setup_id}
+                          onClick={() => onSelect({ kind: 'setup', setup: s, featureIds: fids }, fids.length > 0)}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '7px',
+                            padding: '6px 9px',
+                            borderBottom: '1px solid rgba(255,255,255,0.03)',
+                            cursor: 'pointer',
+                            backgroundColor: isActive ? 'rgba(6,182,212,0.14)' : 'transparent',
+                            borderLeft: isActive ? '2px solid #22d3ee' : '2px solid transparent',
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={allChecked}
+                            ref={(el) => {
+                              if (el) el.indeterminate = !allChecked && someChecked;
+                            }}
+                            onChange={(e) => {
+                              e.stopPropagation();
+                              onToggleFeatureSetCheck(fids);
+                            }}
+                            onClick={(e) => e.stopPropagation()}
+                            style={{ accentColor: '#facc15', cursor: 'pointer', margin: 0, flexShrink: 0 }}
+                          />
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '10.5px', fontWeight: 700, color: '#f1f5f9' }}>
+                              <span>Setup {s.setup_number}</span>
+                              <span style={{ fontSize: '8.5px', fontWeight: 700, padding: '1px 5px', borderRadius: '4px', backgroundColor: 'rgba(56,189,248,0.15)', color: '#7dd3fc' }}>
+                                {s.axis_label}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: '9px', color: '#94a3b8', marginTop: '1px' }}>
+                              {s.feature_count} feat · Cut {formatVolumeCm3(s.cut_volume_cm3, unitSystem)} · {s.estimated_time_minutes.toFixed(1)}m
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
             {features.length === 0 ? (
               <div style={{ textAlign: 'center', padding: '32px 16px', color: '#64748b', fontSize: '12px' }}>
                 No FBM features extracted for this geometry yet. Upload a STEP/IGES file for full feature recognition.
@@ -339,6 +500,8 @@ export const LeftFeaturePanel: React.FC<LeftFeaturePanelProps> = ({
                 if (items.length === 0) return null;
                 const isExpanded = Boolean(expandedCategories[cat.id]);
                 const fids = items.map((f) => f.feature_id);
+                const allChecked = fids.length > 0 && fids.every((id) => checkedFeatureIds.has(id));
+                const someChecked = fids.some((id) => checkedFeatureIds.has(id));
                 const avgDiff =
                   items.reduce(
                     (sum, f) => sum + (difficultyByFeature[String(f.feature_id)]?.score ?? f.complexity_rating ?? 3),
@@ -369,7 +532,20 @@ export const LeftFeaturePanel: React.FC<LeftFeaturePanelProps> = ({
                         gap: '6px',
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flex: 1 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '5px', minWidth: 0, flex: 1 }}>
+                        <input
+                          type="checkbox"
+                          checked={allChecked}
+                          ref={(el) => {
+                            if (el) el.indeterminate = !allChecked && someChecked;
+                          }}
+                          onChange={(e) => {
+                            e.stopPropagation();
+                            onToggleFeatureSetCheck(fids);
+                          }}
+                          onClick={(e) => e.stopPropagation()}
+                          style={{ accentColor: '#facc15', cursor: 'pointer', margin: 0, flexShrink: 0 }}
+                        />
                         {isExpanded ? <ChevronDown size={13} color="#94a3b8" /> : <ChevronRight size={13} color="#94a3b8" />}
                         <span style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: cat.color, flexShrink: 0 }} />
                         <span style={{ fontSize: '11px', fontWeight: 700, color: '#f1f5f9', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -421,6 +597,7 @@ export const LeftFeaturePanel: React.FC<LeftFeaturePanelProps> = ({
                           const fid = f.feature_id;
                           const diff = difficultyByFeature[String(fid)];
                           const diffScore = diff?.score ?? f.complexity_rating ?? 3;
+                          const isChecked = checkedFeatureIds.has(fid);
                           const isSelected =
                             (activeSelection?.kind === 'feature' && activeSelection.featureId === fid) ||
                             highlightedFeatureIds.includes(fid);
@@ -441,18 +618,28 @@ export const LeftFeaturePanel: React.FC<LeftFeaturePanelProps> = ({
                                 display: 'flex',
                                 alignItems: 'center',
                                 justifyContent: 'space-between',
-                                padding: '6px 10px',
+                                padding: '6px 9px',
                                 cursor: 'pointer',
                                 borderBottom: '1px solid rgba(255,255,255,0.025)',
-                                backgroundColor: isPrimarySelected
+                                backgroundColor: isPrimarySelected || isChecked
                                   ? 'rgba(250, 204, 21, 0.14)'
                                   : isSelected
                                     ? 'rgba(250, 204, 21, 0.06)'
                                     : 'transparent',
-                                borderLeft: isPrimarySelected ? '2px solid #facc15' : '2px solid transparent',
+                                borderLeft: isPrimarySelected || isChecked ? '2px solid #facc15' : '2px solid transparent',
                                 gap: '6px',
                               }}
                             >
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={(e) => {
+                                  e.stopPropagation();
+                                  onToggleFeatureCheck(fid);
+                                }}
+                                onClick={(e) => e.stopPropagation()}
+                                style={{ accentColor: '#facc15', cursor: 'pointer', margin: 0, flexShrink: 0 }}
+                              />
                               <div style={{ minWidth: 0, flex: 1 }}>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '11px', fontWeight: isPrimarySelected ? 700 : 500, color: isPrimarySelected ? '#fef08a' : '#e2e8f0' }}>
                                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -461,7 +648,7 @@ export const LeftFeaturePanel: React.FC<LeftFeaturePanelProps> = ({
                                   {hasRisk && <AlertTriangle size={10} color="#f59e0b" style={{ flexShrink: 0 }} />}
                                 </div>
                                 <div style={{ fontSize: '10px', color: '#64748b', display: 'flex', alignItems: 'center', gap: '6px', marginTop: '1px' }}>
-                                  <span>{formatPrimaryDimension(f)}</span>
+                                  <span>{formatPrimaryDimension(f, unitSystem)}</span>
                                   {isTight && (
                                     <span style={{ color: '#c084fc', fontWeight: 700 }}>{tol}</span>
                                   )}
@@ -536,6 +723,8 @@ export const LeftFeaturePanel: React.FC<LeftFeaturePanelProps> = ({
                               : typeof op.feature_id === 'number'
                                 ? [op.feature_id]
                                 : [];
+                          const allChecked = fids.length > 0 && fids.every((id) => checkedFeatureIds.has(id));
+                          const someChecked = fids.some((id) => checkedFeatureIds.has(id));
                           const isSelected =
                             activeSelection?.kind === 'operation' && activeSelection.operationId === op.operation_id;
                           return (
@@ -551,6 +740,21 @@ export const LeftFeaturePanel: React.FC<LeftFeaturePanelProps> = ({
                               }}
                             >
                               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', fontWeight: 600, color: isSelected ? '#fef08a' : '#e2e8f0' }}>
+                                {fids.length > 0 && (
+                                  <input
+                                    type="checkbox"
+                                    checked={allChecked}
+                                    ref={(el) => {
+                                      if (el) el.indeterminate = !allChecked && someChecked;
+                                    }}
+                                    onChange={(e) => {
+                                      e.stopPropagation();
+                                      onToggleFeatureSetCheck(fids);
+                                    }}
+                                    onClick={(e) => e.stopPropagation()}
+                                    style={{ accentColor: '#facc15', cursor: 'pointer', margin: 0, flexShrink: 0 }}
+                                  />
+                                )}
                                 <Wrench size={11} color="#a855f7" style={{ flexShrink: 0 }} />
                                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{op.operation_name}</span>
                               </div>
@@ -598,12 +802,15 @@ export const LeftFeaturePanel: React.FC<LeftFeaturePanelProps> = ({
                 const isHigh = w.severity === 'high';
                 const color = isHigh ? '#ef4444' : w.severity === 'medium' ? '#f59e0b' : '#3b82f6';
                 const isActive = activeSelection?.kind === 'warning' && activeSelection.warningId === w.id;
+                const fids = w.feature_ids || [];
+                const allChecked = fids.length > 0 && fids.every((id) => checkedFeatureIds.has(id));
+                const someChecked = fids.some((id) => checkedFeatureIds.has(id));
                 return (
                   <div
                     key={w.id}
                     onClick={() =>
-                      w.feature_ids?.length > 0 &&
-                      onSelect({ kind: 'warning', warningId: w.id, title: w.title, featureIds: w.feature_ids }, true)
+                      fids.length > 0 &&
+                      onSelect({ kind: 'warning', warningId: w.id, title: w.title, featureIds: fids }, true)
                     }
                     style={{
                       padding: '10px',
@@ -611,24 +818,58 @@ export const LeftFeaturePanel: React.FC<LeftFeaturePanelProps> = ({
                       backgroundColor: isActive ? `${color}22` : `${color}0f`,
                       border: `1px solid ${isActive ? color : `${color}33`}`,
                       borderLeft: `3px solid ${color}`,
-                      cursor: w.feature_ids?.length > 0 ? 'pointer' : 'default',
+                      cursor: fids.length > 0 ? 'pointer' : 'default',
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
-                      <span style={{ fontSize: '11px', fontWeight: 700, color: '#f8fafc' }}>{w.title}</span>
-                      <span style={{ fontSize: '9px', fontWeight: 700, textTransform: 'uppercase', color, padding: '1px 5px', borderRadius: '4px', backgroundColor: `${color}20` }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                        {fids.length > 0 && (
+                          <input
+                            type="checkbox"
+                            checked={allChecked}
+                            ref={(el) => {
+                              if (el) el.indeterminate = !allChecked && someChecked;
+                            }}
+                            onChange={(e) => {
+                              e.stopPropagation();
+                              onToggleFeatureSetCheck(fids);
+                            }}
+                            onClick={(e) => e.stopPropagation()}
+                            style={{ accentColor: '#facc15', cursor: 'pointer', margin: 0, flexShrink: 0 }}
+                          />
+                        )}
+                        <span style={{ fontSize: '11px', fontWeight: 700, color: '#f8fafc' }}>{w.title}</span>
+                      </div>
+                      <span style={{ fontSize: '9px', fontWeight: 700, textTransform: 'uppercase', color, padding: '1px 5px', borderRadius: '4px', backgroundColor: `${color}20`, flexShrink: 0 }}>
                         {w.severity}
                       </span>
                     </div>
+                    {w.metric_label && (
+                      <div style={{ marginTop: '4px' }}>
+                        <span
+                          style={{
+                            fontSize: '9px',
+                            fontWeight: 700,
+                            padding: '2px 6px',
+                            borderRadius: '4px',
+                            color: '#e2e8f0',
+                            backgroundColor: 'rgba(15, 23, 42, 0.75)',
+                            border: `1px solid ${color}55`,
+                          }}
+                        >
+                          {w.metric_label}
+                        </span>
+                      </div>
+                    )}
                     <div style={{ fontSize: '10px', color: '#cbd5e1', marginTop: '4px', lineHeight: 1.4 }}>{w.description}</div>
                     {w.recommendation && (
                       <div style={{ fontSize: '10px', color: '#94a3b8', marginTop: '5px', fontStyle: 'italic' }}>
                         Tip: {w.recommendation}
                       </div>
                     )}
-                    {w.feature_ids?.length > 0 && (
+                    {fids.length > 0 && (
                       <div style={{ marginTop: '6px', display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '10px', fontWeight: 700, color }}>
-                        <Crosshair size={10} /> Highlight {w.feature_ids.length} feature{w.feature_ids.length === 1 ? '' : 's'}
+                        <Crosshair size={10} /> Highlight {fids.length} feature{fids.length === 1 ? '' : 's'}
                       </div>
                     )}
                   </div>

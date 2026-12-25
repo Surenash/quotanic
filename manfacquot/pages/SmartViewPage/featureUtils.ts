@@ -132,18 +132,63 @@ export const formatOrientation = (
   return `Angled (${x.toFixed(1)}, ${y.toFixed(1)}, ${z.toFixed(1)})`;
 };
 
-export const formatPrimaryDimension = (f: FBMFeature): string => {
+export const formatLength = (mm: number, unit: 'mm' | 'in' = 'mm', decimals?: number): string => {
+  if (!Number.isFinite(mm)) return '—';
+  if (unit === 'in') {
+    return `${(mm / 25.4).toFixed(decimals ?? 3)} in`;
+  }
+  return `${mm.toFixed(decimals ?? 1)} mm`;
+};
+
+export const formatArea = (mm2: number, unit: 'mm' | 'in' = 'mm'): string => {
+  if (!Number.isFinite(mm2)) return '—';
+  if (unit === 'in') {
+    return `${(mm2 / 645.16).toFixed(3)} in²`;
+  }
+  return `${mm2.toFixed(1)} mm²`;
+};
+
+export const formatVolumeCm3 = (cm3: number, unit: 'mm' | 'in' = 'mm'): string => {
+  if (!Number.isFinite(cm3)) return '—';
+  if (unit === 'in') {
+    return `${(cm3 / 16.387064).toFixed(2)} in³`;
+  }
+  return `${cm3.toFixed(2)} cm³`;
+};
+
+export const formatSurfaceAreaCm2 = (cm2: number, unit: 'mm' | 'in' = 'mm'): string => {
+  if (!Number.isFinite(cm2)) return '—';
+  if (unit === 'in') {
+    return `${(cm2 / 6.4516).toFixed(2)} in²`;
+  }
+  return `${cm2.toFixed(2)} cm²`;
+};
+
+export const formatWeightG = (grams: number, unit: 'mm' | 'in' = 'mm'): string => {
+  if (!Number.isFinite(grams)) return '—';
+  if (unit === 'in') {
+    const lb = grams / 453.59237;
+    if (lb < 0.25) return `${(grams / 28.349523).toFixed(2)} oz`;
+    return `${lb.toFixed(3)} lb`;
+  }
+  if (grams >= 1000) return `${(grams / 1000).toFixed(2)} kg`;
+  return `${grams.toFixed(1)} g`;
+};
+
+export const formatPrimaryDimension = (f: FBMFeature, unit: 'mm' | 'in' = 'mm'): string => {
   if (f.thread_type) {
     if (typeof f.depth === 'number' && Number.isFinite(f.depth) && f.depth > 0) {
-      return `${f.thread_type} · ${f.depth.toFixed(1)}mm`;
+      return `${f.thread_type} · ${formatLength(f.depth, unit, unit === 'in' ? 2 : 1)}`;
     }
     return f.thread_type;
   }
   if (typeof f.diameter === 'number' && Number.isFinite(f.diameter) && f.diameter > 0) {
+    const dStr = unit === 'in' ? `Ø${(f.diameter / 25.4).toFixed(3)}` : `Ø${f.diameter.toFixed(1)}`;
     if (typeof f.depth === 'number' && Number.isFinite(f.depth) && f.depth > 0) {
-      return `Ø${f.diameter.toFixed(1)} × ${f.depth.toFixed(1)}mm`;
+      const dpStr = unit === 'in' ? `${(f.depth / 25.4).toFixed(3)}in` : `${f.depth.toFixed(1)}mm`;
+      return `${dStr} × ${dpStr}`;
     }
-    return `Ø${f.diameter.toFixed(1)}mm`;
+    return `${dStr}${unit === 'in' ? 'in' : 'mm'}`;
   }
   if (
     typeof f.width === 'number' &&
@@ -153,10 +198,13 @@ export const formatPrimaryDimension = (f: FBMFeature): string => {
     Number.isFinite(f.length) &&
     f.length > 0
   ) {
+    if (unit === 'in') {
+      return `${(f.width / 25.4).toFixed(2)} × ${(f.length / 25.4).toFixed(2)}in`;
+    }
     return `${f.width.toFixed(1)} × ${f.length.toFixed(1)}mm`;
   }
   if (typeof f.area === 'number' && Number.isFinite(f.area) && f.area > 0) {
-    return `${f.area.toFixed(1)} mm²`;
+    return formatArea(f.area, unit);
   }
   return '—';
 };

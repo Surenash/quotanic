@@ -199,6 +199,17 @@ class FBMAnalyzer:
             # Add boss/protrusion data
             if getattr(feature, 'height', None) is not None and feature.height > 0:
                 feature_data['height'] = float(feature.height)
+
+            # Add optional fillet/groove radius and T-slot dimensions
+            geom = getattr(feature, 'geometry', None)
+            if isinstance(geom, dict):
+                rad = geom.get('radius')
+                if isinstance(rad, (int, float)) and rad > 0:
+                    feature_data['radius'] = float(rad)
+            for slot_attr in ('slot_width', 'slot_depth', 'head_width'):
+                sval = getattr(feature, slot_attr, None)
+                if isinstance(sval, (int, float)) and sval > 0:
+                    feature_data[slot_attr] = float(sval)
             
             result.append(feature_data)
         

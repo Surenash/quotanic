@@ -39,6 +39,10 @@ export interface FBMFeature {
   alternative_strategies?: string[] | null;
   risk_factors?: string[] | null;
   pattern_id?: number | null;
+  radius?: number | null;
+  slot_width?: number | null;
+  slot_depth?: number | null;
+  head_width?: number | null;
 }
 
 export interface FBMOperation {
@@ -80,12 +84,83 @@ export interface FeatureDifficultyDetail {
 
 export interface DFMWarning {
   id: string;
+  code?: string;
   severity: 'high' | 'medium' | 'low' | string;
   category?: string;
   title: string;
+  metric_label?: string | null;
   description: string;
   recommendation?: string;
   feature_ids: number[];
+}
+
+export interface SetupPlanItem {
+  setup_id: string;
+  setup_number: number;
+  name: string;
+  axis_label: string;
+  direction: number[];
+  feature_ids: number[];
+  feature_count: number;
+  operation_count: number;
+  estimated_time_minutes: number;
+  cut_volume_cm3: number;
+}
+
+export interface StockAnalysis {
+  stock_type: string;
+  stock_allowance_mm: number;
+  part_bbox_mm: [number, number, number];
+  stock_bbox_mm: [number, number, number];
+  stock_diameter_mm?: number | null;
+  stock_length_mm?: number | null;
+  part_volume_cm3: number;
+  stock_volume_cm3: number;
+  total_cut_volume_cm3: number;
+  surface_area_cm2: number;
+  buy_to_fly_ratio: number;
+  density_g_cm3: number;
+  estimated_part_weight_g: number;
+  estimated_stock_weight_g: number;
+}
+
+export interface QuoteSimulationRequest {
+  material?: string;
+  quantity?: number;
+  tolerances?: string;
+  surface_finish?: string;
+  lead_time_tier?: 'standard' | 'expedited' | 'rush';
+  manufacturer_id?: string | number;
+}
+
+export interface QuoteSimulationResponse {
+  inputs: {
+    material: string;
+    quantity: number;
+    tolerances: string;
+    surface_finish: string;
+    lead_time_tier: 'standard' | 'expedited' | 'rush';
+  };
+  manufacturer_name: string;
+  unit_price_usd: number;
+  total_price_usd: number;
+  estimated_lead_time_days: number;
+  baseline_quote_usd: number | null;
+  delta_usd: number | null;
+  delta_percent: number | null;
+  breakdown_per_unit: Record<string, number>;
+  breakdown_total: Record<string, number>;
+  quantity_breaks: Array<{
+    quantity: number;
+    unit_price_usd: number;
+    total_price_usd: number;
+    estimated_lead_time_days: number;
+    savings_percent: number;
+  }>;
+  available_materials: string[];
+  available_tolerances: Array<{ value: string; label: string }>;
+  available_finishes: Array<{ value: string; label: string }>;
+  available_lead_times: Array<{ value: string; label: string }>;
 }
 
 export interface CriticalDimension {
@@ -104,6 +179,8 @@ export interface CriticalDimension {
 export interface ManufacturingIntelligence {
   available?: boolean;
   difficulty_score?: number;
+  setup_plan?: SetupPlanItem[];
+  stock_analysis?: StockAnalysis;
   manufacturing_process_recommendation?: {
     primary_process?: string | null;
     alternative_processes?: string[];
@@ -258,5 +335,6 @@ export type ActiveSelection =
   | { kind: 'category'; categoryId: FeatureCategoryId; featureIds: number[] }
   | { kind: 'operation'; operationId: number; featureIds: number[] }
   | { kind: 'pattern'; patternId: number; featureIds: number[] }
+  | { kind: 'setup'; setup: SetupPlanItem; featureIds: number[] }
   | { kind: 'warning'; warningId: string; title: string; featureIds: number[] }
   | null;

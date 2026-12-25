@@ -50,4 +50,7 @@ urlpatterns = [
     
     # GET /api/designs/<uuid:id>/fbm-intelligence/ - Comprehensive manufacturing intelligence
     path('<uuid:id>/fbm-intelligence/', views.FBMManufacturingIntelligenceView.as_view(), name='fbm_intelligence'),
+
+    # POST /api/designs/<uuid:id>/simulate-quote/ - Interactive What-If quote simulator
+    path('<uuid:id>/simulate-quote/', views.DesignSimulateQuoteView.as_view(), name='design_simulate_quote'),
 ]

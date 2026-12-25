@@ -185,7 +185,7 @@ class SmartViewIntelligenceTests(TestCase):
 
         adv = report["advanced_insights"]
         self.assertEqual(adv["feature_breakdown"]["total_features"], 3)
-        self.assertEqual(len(adv["setup_summary"]), 2)
+        self.assertEqual(len(adv["setup_summary"]), 3)
         self.assertTrue(adv["multi_axis_required"])
 
     def test_orientation_axis_dict_and_string(self):
@@ -407,4 +407,149 @@ class SmartViewFBMRegressionTests(TestCase):
         self.assertEqual(fbm_manufacturing_intelligence._classify_feature_category("Chamfer"), "Fillets & Chamfers")
         self.assertEqual(fbm_manufacturing_intelligence._classify_feature_category("Keyway"), "Slots & Grooves")
         self.assertEqual(fbm_manufacturing_intelligence._classify_feature_category("Circular Groove (O-Ring)"), "Slots & Grooves")
+
+
+class Tier1SmartViewTests(TestCase):
+    def setUp(self):
+        self.customer = User.objects.create_user(
+            email="tier1_cust@quotanic.com", password="Password123!", role=UserRole.CUSTOMER
+        )
+        self.other_customer = User.objects.create_user(
+            email="tier1_other@quotanic.com", password="Password123!", role=UserRole.CUSTOMER
+        )
+        self.mfg = User.objects.create_user(
+            email="tier1_mfg@quotanic.com", password="Password123!", role=UserRole.MANUFACTURER
+        )
+        self.design = Design.objects.create(
+            customer=self.customer,
+            design_name="Tier 1 Test Part",
+            s3_file_key="uploads/designs/tier1_test.step",
+            material="Aluminum 6061",
+            quantity=1,
+            tolerances="±0.125 mm",
+            surface_finish="As Machined",
+            status=DesignStatus.ANALYSIS_COMPLETE,
+            geometric_data=SAMPLE_GEOMETRIC_DATA,
+        )
+        self.client = APIClient()
+
+    def test_compute_setups_and_stock_round_bar_and_plate(self):
+        # Round Bar (turned/cylindrical part)
+        cyl_data = {
+            "volume_cm3": 30.0,
+            "bbox_mm": [30.0, 90.0, 30.0],
+            "surface_area_cm2": 120.0,
+            "fbm_features": [
+                {"feature_id": 0, "feature_type": "Circular Boss", "orientation": {"x": 0, "y": 1, "z": 0}, "volume": 20.0},
+                {"feature_id": 1, "feature_type": "External Thread", "orientation": {"x": 0, "y": 1, "z": 0}, "volume": 5.0, "thread_type": "M18.0x1.18", "thread_pitch": 1.18},
+                {"feature_id": 2, "feature_type": "Keyway", "orientation": {"x": 1, "y": 0, "z": 0}, "volume": 5.0},
+            ],
+            "fbm_operations": [
+                {"operation_id": 1, "feature_ids": [0, 1], "estimated_time": 6.0},
+                {"operation_id": 2, "feature_ids": [2], "estimated_time": 4.0},
+            ],
+        }
+        setups, stock = fbm_manufacturing_intelligence.compute_setups_and_stock(cyl_data, "Aluminum 6061")
+        self.assertEqual(stock["stock_type"], "Round Bar")
+        self.assertGreater(stock["stock_volume_cm3"], stock["part_volume_cm3"])
+        self.assertGreater(stock["buy_to_fly_ratio"], 1.0)
+        self.assertGreaterEqual(len(setups), 2)
+        self.assertAlmostEqual(
+            sum(s["cut_volume_cm3"] for s in setups), stock["total_cut_volume_cm3"], places=1
+        )
+        self.assertEqual(setups[0]["setup_id"], "spindle")
+
+        # Plate / Block (prismatic part)
+        plate_data = {
+            "volume_cm3": 80.0,
+            "bbox_mm": [100.0, 60.0, 20.0],
+            "surface_area_cm2": 180.0,
+            "fbm_features": [
+                {"feature_id": 0, "feature_type": "Rectangular Pocket", "orientation": {"x": 0, "y": 0, "z": 1}, "volume": 15.0},
+                {"feature_id": 1, "feature_type": "Through Hole", "orientation": {"x": 0, "y": 0, "z": -1}, "volume": 5.0},
+            ],
+            "fbm_operations": [
+                {"operation_id": 1, "feature_ids": [0], "estimated_time": 5.0},
+                {"operation_id": 2, "feature_ids": [1], "estimated_time": 2.0},
+            ],
+        }
+        p_setups, p_stock = fbm_manufacturing_intelligence.compute_setups_and_stock(plate_data, "Steel 1018")
+        self.assertEqual(p_stock["stock_type"], "Plate / Block")
+        self.assertEqual(len(p_setups), 2)
+        self.assertAlmostEqual(
+            sum(s["cut_volume_cm3"] for s in p_setups), p_stock["total_cut_volume_cm3"], places=1
+        )
+
+    def test_machinist_dfm_traps_emitted_with_metric_labels(self):
+        trap_data = {
+            "volume_cm3": 25.0,
+            "bbox_mm": [50.0, 50.0, 40.0],
+            "surface_area_cm2": 100.0,
+            "fbm_geometry_analysis": {"has_thin_walls": True, "min_wall_thickness": 0.9, "has_undercuts": False},
+            "fbm_features": [
+                {"feature_id": 0, "feature_type": "Blind Hole", "diameter": 2.0, "depth": 12.0, "orientation": {"x": 0, "y": 0, "z": 1}},
+                {"feature_id": 1, "feature_type": "Rectangular Pocket", "width": 6.0, "depth": 22.0, "orientation": {"x": 0, "y": 0, "z": 1}},
+                {"feature_id": 2, "feature_type": "Fillet", "radius": 0.8, "orientation": {"x": 1, "y": 0, "z": 0}},
+                {"feature_id": 3, "feature_type": "External Thread", "thread_type": "M12.0x1.0", "thread_pitch": 1.0, "orientation": {"x": 0, "y": 0, "z": 1}},
+            ],
+            "fbm_operations": [],
+        }
+        intel = fbm_manufacturing_intelligence.generate_comprehensive_analysis(
+            trap_data, "Aluminum 6061", quantity=1, tolerances="±0.025 mm"
+        )
+        warnings = intel["manufacturing_difficulty"]["dfm_warnings"]
+        codes = {w["code"]: w for w in warnings}
+        for expected in (
+            "deep_hole",
+            "small_hole_diameter",
+            "flat_bottom_hole",
+            "deep_cut_cavity",
+            "small_internal_radius",
+            "sharp_internal_corner",
+            "threaded_features",
+            "thin_wall",
+            "tight_tolerance",
+        ):
+            self.assertIn(expected, codes, f"Missing DFM trap code: {expected}")
+            self.assertTrue(codes[expected].get("metric_label"), f"Missing metric_label on {expected}")
+        self.assertIn("setup_plan", intel)
+        self.assertIn("stock_analysis", intel)
+
+    def test_simulate_quote_endpoint_permissions_and_what_if(self):
+        url = reverse("design_simulate_quote", args=[self.design.id])
+
+        # Unauthenticated -> 401
+        self.assertEqual(self.client.post(url, {}, format="json").status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Unrelated customer -> 403
+        self.client.force_authenticate(user=self.other_customer)
+        self.assertEqual(self.client.post(url, {}, format="json").status_code, status.HTTP_403_FORBIDDEN)
+
+        # Invalid quantity -> 400
+        self.client.force_authenticate(user=self.customer)
+        self.assertEqual(self.client.post(url, {"quantity": 0}, format="json").status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self.client.post(url, {"lead_time_tier": "invalid"}, format="json").status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Baseline simulation (customer)
+        base_res = self.client.post(url, {"material": "Aluminum 6061", "quantity": 1, "tolerances": "±0.125 mm", "surface_finish": "As Machined", "lead_time_tier": "standard"}, format="json")
+        self.assertEqual(base_res.status_code, status.HTTP_200_OK)
+        base_total = base_res.data["total_price_usd"]
+        self.assertGreater(len(base_res.data["quantity_breaks"]), 4)
+
+        # Tougher spec must cost more and lower lead time on rush
+        rush_res = self.client.post(url, {"material": "Titanium Ti-6Al-4V", "quantity": 1, "tolerances": "±0.025 mm", "surface_finish": "Anodize Type III", "lead_time_tier": "rush"}, format="json")
+        self.assertEqual(rush_res.status_code, status.HTTP_200_OK)
+        self.assertGreater(rush_res.data["total_price_usd"], base_total)
+
+        # Manufacturer can simulate non-internal design too
+        self.client.force_authenticate(user=self.mfg)
+        mfg_res = self.client.post(url, {"quantity": 25}, format="json")
+        self.assertEqual(mfg_res.status_code, status.HTTP_200_OK)
+        self.assertLess(mfg_res.data["unit_price_usd"], base_res.data["unit_price_usd"])
+
+        # Design row must NOT be mutated
+        self.design.refresh_from_db()
+        self.assertEqual(self.design.material, "Aluminum 6061")
+        self.assertEqual(self.design.quantity, 1)
+
 

@@ -452,6 +452,9 @@ def perform_fbm_analysis(file_path, file_extension, material="Aluminum", quantit
                 
                 # Add intelligence report to analysis results
                 analysis_results["manufacturing_intelligence"] = intelligence_report
+                setup_plan = intelligence_report.get("setup_plan") if isinstance(intelligence_report, dict) else None
+                if setup_plan:
+                    analysis_results.setdefault("fbm_summary", {})["number_of_setups"] = max(1, len(setup_plan))
                 
                 logger.info("Manufacturing intelligence generated successfully")
         except Exception as intel_error:

@@ -8,16 +8,23 @@ import {
   Wrench,
   AlertTriangle,
 } from 'lucide-react';
+import { UnitSystem } from '../../types/types';
 import {
   ActiveSelection,
   ManufacturingIntelligence,
   SmartViewDesign,
+  StockAnalysis,
 } from './types';
 import {
+  formatLength,
+  formatSurfaceAreaCm2,
+  formatVolumeCm3,
+  formatWeightG,
   getDifficultyColor,
   humanizeEnum,
   parseQuoteBreakdown,
 } from './featureUtils';
+import { QuoteSimulatorPanel } from './QuoteSimulatorPanel';
 
 type RightTab = 'difficulty' | 'qc' | 'specs' | 'tooling' | 'cost';
 
@@ -27,6 +34,8 @@ interface RightInsightsPanelProps {
   intelligence: ManufacturingIntelligence;
   quotes: any[];
   initialQuoteId?: string | null;
+  unitSystem: UnitSystem;
+  stockAnalysis?: StockAnalysis;
   formatPrice: (amount: number | string) => string;
   onSelect: (selection: ActiveSelection, shouldFocus?: boolean) => void;
 }
@@ -37,6 +46,8 @@ export const RightInsightsPanel: React.FC<RightInsightsPanelProps> = ({
   intelligence,
   quotes,
   initialQuoteId,
+  unitSystem,
+  stockAnalysis,
   formatPrice,
   onSelect,
 }) => {
@@ -354,12 +365,40 @@ export const RightInsightsPanel: React.FC<RightInsightsPanelProps> = ({
                 <Row label="Quantity" value={`${design.quantity || 1} units`} />
                 <Row
                   label="Bounding Box"
-                  value={Array.isArray(bbox) && bbox.length === 3 ? `${Number(bbox[0]).toFixed(1)} × ${Number(bbox[1]).toFixed(1)} × ${Number(bbox[2]).toFixed(1)} mm` : 'N/A'}
+                  value={
+                    Array.isArray(bbox) && bbox.length === 3
+                      ? `${formatLength(Number(bbox[0]), unitSystem)} × ${formatLength(Number(bbox[1]), unitSystem)} × ${formatLength(Number(bbox[2]), unitSystem)}`
+                      : 'N/A'
+                  }
                 />
-                <Row label="Volume" value={volume ? `${Number(volume).toFixed(2)} cm³` : 'N/A'} />
-                <Row label="Surface Area" value={surfArea ? `${Number(surfArea).toFixed(2)} cm²` : 'N/A'} />
+                <Row label="Volume" value={volume ? formatVolumeCm3(Number(volume), unitSystem) : 'N/A'} />
+                <Row label="Surface Area" value={surfArea ? formatSurfaceAreaCm2(Number(surfArea), unitSystem) : 'N/A'} />
               </div>
             </div>
+
+            {stockAnalysis && (
+              <div style={{ ...boxStyle, borderColor: 'rgba(56,189,248,0.3)' }}>
+                <div style={{ ...microLabel, color: '#38bdf8' }}>RAW STOCK & CUT VOLUME</div>
+                <div style={{ marginTop: '8px' }}>
+                  <Row label="Stock Type" value={stockAnalysis.stock_type} bold />
+                  <Row
+                    label="Raw Stock Size"
+                    value={
+                      stockAnalysis.stock_diameter_mm && stockAnalysis.stock_length_mm
+                        ? `Ø${formatLength(stockAnalysis.stock_diameter_mm, unitSystem)} × ${formatLength(stockAnalysis.stock_length_mm, unitSystem)}`
+                        : stockAnalysis.stock_bbox_mm
+                          ? `${formatLength(stockAnalysis.stock_bbox_mm[0], unitSystem)} × ${formatLength(stockAnalysis.stock_bbox_mm[1], unitSystem)} × ${formatLength(stockAnalysis.stock_bbox_mm[2], unitSystem)}`
+                          : 'N/A'
+                    }
+                  />
+                  <Row label="Part Volume" value={formatVolumeCm3(stockAnalysis.part_volume_cm3, unitSystem)} />
+                  <Row label="Cut Volume" value={formatVolumeCm3(stockAnalysis.total_cut_volume_cm3, unitSystem)} bold />
+                  <Row label="Buy-to-Fly Ratio" value={`${stockAnalysis.buy_to_fly_ratio.toFixed(2)}×`} />
+                  <Row label="Est. Part Mass" value={formatWeightG(stockAnalysis.estimated_part_weight_g, unitSystem)} />
+                  <Row label="Est. Stock Mass" value={formatWeightG(stockAnalysis.estimated_stock_weight_g, unitSystem)} />
+                </div>
+              </div>
+            )}
 
             <div style={boxStyle}>
               <div style={microLabel}>MATERIAL PROPERTIES</div>
@@ -370,7 +409,7 @@ export const RightInsightsPanel: React.FC<RightInsightsPanelProps> = ({
                 <Row label="Density" value={mat.density_g_cm3 ? `${mat.density_g_cm3} g/cm³` : 'N/A'} />
                 <Row label="Tensile Str." value={mat.tensile_strength_mpa ? `${mat.tensile_strength_mpa} MPa` : 'N/A'} />
                 <Row label="Coolant" value={mat.recommended_coolant || 'Flood'} />
-                <Row label="Est. Weight" value={mat.estimated_part_weight_g ? `${mat.estimated_part_weight_g} g` : 'N/A'} />
+                <Row label="Est. Weight" value={mat.estimated_part_weight_g ? formatWeightG(Number(mat.estimated_part_weight_g), unitSystem) : 'N/A'} />
                 <Row label="Est. Raw Mat." value={mat.estimated_stock_cost_usd ? formatPrice(mat.estimated_stock_cost_usd) : 'N/A'} />
               </div>
             </div>
@@ -416,7 +455,7 @@ export const RightInsightsPanel: React.FC<RightInsightsPanelProps> = ({
                       }}
                     >
                       <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', fontWeight: 700, color: '#f1f5f9' }}>
-                        <span>{t.tool_type} Ø{t.diameter_mm.toFixed(1)}mm</span>
+                        <span>{t.tool_type} Ø{formatLength(t.diameter_mm, unitSystem)}</span>
                         <span style={{ color: '#22d3ee' }}>{formatPrice(t.estimated_tool_cost)}</span>
                       </div>
                       <div style={{ fontSize: '9px', color: '#94a3b8', marginTop: '2px' }}>
@@ -467,6 +506,8 @@ export const RightInsightsPanel: React.FC<RightInsightsPanelProps> = ({
         {/* --- COST & QUOTES TAB --- */}
         {activeTab === 'cost' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <QuoteSimulatorPanel design={design} formatPrice={formatPrice} />
+
             {quotes.length > 1 && (
               <div>
                 <div style={microLabel}>SELECT QUOTE</div>

@@ -1,10 +1,20 @@
 
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
-import { OrbitControls, Grid, Environment } from '@react-three/drei';
+import { OrbitControls, Grid, Environment, GizmoHelper, GizmoViewcube, Html } from '@react-three/drei';
 import * as THREE from 'three';
 import Model from './Model';
-import { ViewPreset, SupportedExtensions, FeatureMeshMap, ViewerColorMode, CameraFocusTarget } from '../../types/types';
+import {
+  ViewPreset,
+  SupportedExtensions,
+  FeatureMeshMap,
+  ViewerColorMode,
+  CameraFocusTarget,
+  UnitSystem,
+  SectionPlaneState,
+  MeasurementItem,
+  MeasurementPoint,
+} from '../../types/types';
 import { CAMERA_VIEW_DIRECTIONS } from '../constants';
 
 interface SceneProps {
@@ -32,7 +42,23 @@ interface SceneProps {
   focusTarget?: CameraFocusTarget | null;
   onFeatureClick?: (featureId: number | null) => void;
   onFeatureHover?: (featureId: number | null) => void;
+  showEdges?: boolean;
+  showViewCube?: boolean;
+  showStockBox?: boolean;
+  stockBoxMm?: [number, number, number] | null;
+  sectionPlane?: SectionPlaneState;
+  measureMode?: boolean;
+  measurements?: MeasurementItem[];
+  pendingMeasurePoint?: MeasurementPoint | null;
+  onMeasurePointClick?: (point: MeasurementPoint) => void;
+  onRemoveMeasurement?: (id: string) => void;
+  unitSystem?: UnitSystem;
 }
+
+const fmtDim = (mm: number, unit: UnitSystem): string => {
+  if (unit === 'in') return `${(mm / 25.4).toFixed(2)} in`;
+  return `${mm.toFixed(1)} mm`;
+};
 
 const Scene: React.FC<SceneProps> = ({ 
   modelUrl, fileExtension, view, isViewLocked, onUserInteraction,
@@ -40,7 +66,11 @@ const Scene: React.FC<SceneProps> = ({
   showGrid, showAxes, resetKey, onLoadComplete,
   featureMap, highlightedFeatureIds, hoveredFeatureId,
   featureCategoryColors, featureDifficultyMap, colorMode,
-  xrayMode, focusTarget, onFeatureClick, onFeatureHover
+  xrayMode, focusTarget, onFeatureClick, onFeatureHover,
+  showEdges = false, showViewCube = false, showStockBox = false,
+  stockBoxMm = null, sectionPlane, measureMode = false,
+  measurements = [], pendingMeasurePoint = null,
+  onMeasurePointClick, onRemoveMeasurement, unitSystem = 'mm',
 }) => {
   const { camera, size, gl } = useThree();
   const orbitRef = useRef<any>(null);
@@ -50,6 +80,10 @@ const Scene: React.FC<SceneProps> = ({
   const [modelBounds, setModelBounds] = useState<THREE.Box3 | null>(null);
   const [baseDistance, setBaseDistance] = useState(10);
   const loadTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    gl.localClippingEnabled = true;
+  }, [gl]);
 
   useEffect(() => {
     return () => {
@@ -190,6 +224,109 @@ const Scene: React.FC<SceneProps> = ({
     }
   });
 
+  // Compute clipping plane & visual guide quad in centered world space
+  const modelSize = useMemo(() => {
+    if (!modelBounds) return new THREE.Vector3(10, 10, 10);
+    const sz = new THREE.Vector3();
+    modelBounds.getSize(sz);
+    return sz;
+  }, [modelBounds]);
+
+  const { clippingPlanes, sectionGuide } = useMemo(() => {
+    if (!sectionPlane?.enabled || !modelBounds) {
+      return { clippingPlanes: [] as THREE.Plane[], sectionGuide: null };
+    }
+    const axis = sectionPlane.axis;
+    const halfExtent =
+      (axis === 'x' ? modelSize.x : axis === 'y' ? modelSize.y : modelSize.z) * 0.5;
+    const offset = (sectionPlane.position * 2 - 1) * (Math.max(halfExtent, 0.5) * 1.05);
+    const normal = new THREE.Vector3(
+      axis === 'x' ? -1 : 0,
+      axis === 'y' ? -1 : 0,
+      axis === 'z' ? -1 : 0
+    );
+    if (sectionPlane.flipped) normal.negate();
+    const point = new THREE.Vector3(
+      axis === 'x' ? offset : 0,
+      axis === 'y' ? offset : 0,
+      axis === 'z' ? offset : 0
+    );
+    const constant = -normal.dot(point);
+    const plane = new THREE.Plane(normal, constant);
+
+    const pad = 1.18;
+    let width = modelSize.x * pad;
+    let height = modelSize.y * pad;
+    let rotation: [number, number, number] = [0, 0, 0];
+    if (axis === 'x') {
+      width = modelSize.z * pad;
+      height = modelSize.y * pad;
+      rotation = [0, Math.PI / 2, 0];
+    } else if (axis === 'y') {
+      width = modelSize.x * pad;
+      height = modelSize.z * pad;
+      rotation = [-Math.PI / 2, 0, 0];
+    }
+
+    return {
+      clippingPlanes: [plane],
+      sectionGuide: {
+        position: [point.x, point.y, point.z] as [number, number, number],
+        rotation,
+        width: Math.max(width, 2),
+        height: Math.max(height, 2),
+      },
+    };
+  }, [sectionPlane, modelBounds, modelSize]);
+
+  // Stock bounding box geometry (outside <Center>, never alters part centering)
+  const stockDims: [number, number, number] = useMemo(() => {
+    if (stockBoxMm && stockBoxMm[0] > 0 && stockBoxMm[1] > 0 && stockBoxMm[2] > 0) {
+      return stockBoxMm;
+    }
+    return [modelSize.x + 6, modelSize.y + 6, modelSize.z + 6];
+  }, [stockBoxMm, modelSize]);
+
+  const stockEdgeGeo = useMemo(() => {
+    const box = new THREE.BoxGeometry(stockDims[0], stockDims[1], stockDims[2]);
+    const edges = new THREE.EdgesGeometry(box);
+    box.dispose();
+    return edges;
+  }, [stockDims]);
+
+  useEffect(() => {
+    return () => {
+      stockEdgeGeo.dispose();
+    };
+  }, [stockEdgeGeo]);
+
+  const sectionGuideEdgeGeo = useMemo(() => {
+    if (!sectionGuide) return null;
+    const g = new THREE.PlaneGeometry(sectionGuide.width, sectionGuide.height);
+    const e = new THREE.EdgesGeometry(g);
+    g.dispose();
+    return e;
+  }, [sectionGuide]);
+
+  useEffect(() => {
+    return () => {
+      sectionGuideEdgeGeo?.dispose();
+    };
+  }, [sectionGuideEdgeGeo]);
+
+  const labelStyle: React.CSSProperties = {
+    fontSize: '10px',
+    fontWeight: 700,
+    color: '#bae6fd',
+    background: 'rgba(12, 74, 110, 0.85)',
+    border: '1px solid rgba(56, 189, 248, 0.45)',
+    borderRadius: '4px',
+    padding: '1px 5px',
+    whiteSpace: 'nowrap',
+    pointerEvents: 'none',
+    fontFamily: 'Inter, system-ui, sans-serif',
+  };
+
   return (
     <>
       {/* Dynamic Lighting */}
@@ -229,7 +366,64 @@ const Scene: React.FC<SceneProps> = ({
         xrayMode={xrayMode}
         onFeatureClick={onFeatureClick}
         onFeatureHover={onFeatureHover}
+        showEdges={showEdges}
+        clippingPlanes={clippingPlanes}
+        measureMode={measureMode}
+        measurements={measurements}
+        pendingMeasurePoint={pendingMeasurePoint}
+        onMeasurePointClick={onMeasurePointClick}
+        onRemoveMeasurement={onRemoveMeasurement}
+        unitSystem={unitSystem}
       />
+
+      {/* Section / Clipping Plane Guide */}
+      {sectionGuide && (
+        <group position={sectionGuide.position} rotation={sectionGuide.rotation}>
+          <mesh raycast={() => null} renderOrder={4}>
+            <planeGeometry args={[sectionGuide.width, sectionGuide.height]} />
+            <meshBasicMaterial
+              color="#22d3ee"
+              transparent
+              opacity={0.08}
+              depthWrite={false}
+              side={THREE.DoubleSide}
+            />
+          </mesh>
+          {sectionGuideEdgeGeo && (
+            <lineSegments geometry={sectionGuideEdgeGeo} raycast={() => null} renderOrder={5}>
+              <lineBasicMaterial color="#22d3ee" transparent opacity={0.75} />
+            </lineSegments>
+          )}
+        </group>
+      )}
+
+      {/* 3D Raw Stock Bounding Box Overlay (outside <Center>) */}
+      {showStockBox && modelBounds && (
+        <group>
+          <mesh raycast={() => null}>
+            <boxGeometry args={stockDims} />
+            <meshBasicMaterial
+              color="#38bdf8"
+              transparent
+              opacity={0.04}
+              depthWrite={false}
+              side={THREE.DoubleSide}
+            />
+          </mesh>
+          <lineSegments geometry={stockEdgeGeo} raycast={() => null} renderOrder={4}>
+            <lineBasicMaterial color="#38bdf8" transparent opacity={0.72} />
+          </lineSegments>
+          <Html position={[0, stockDims[1] * 0.5 + 0.5, stockDims[2] * 0.5]} center style={{ pointerEvents: 'none' }}>
+            <div style={labelStyle}>L {fmtDim(stockDims[0], unitSystem)}</div>
+          </Html>
+          <Html position={[stockDims[0] * 0.5, 0, stockDims[2] * 0.5]} center style={{ pointerEvents: 'none' }}>
+            <div style={labelStyle}>H {fmtDim(stockDims[1], unitSystem)}</div>
+          </Html>
+          <Html position={[stockDims[0] * 0.5, -stockDims[1] * 0.5, 0]} center style={{ pointerEvents: 'none' }}>
+            <div style={labelStyle}>W {fmtDim(stockDims[2], unitSystem)}</div>
+          </Html>
+        </group>
+      )}
       
       <OrbitControls
         ref={orbitRef}
@@ -239,6 +433,18 @@ const Scene: React.FC<SceneProps> = ({
         minDistance={baseDistance / 25}
         maxDistance={baseDistance * 20}
       />
+
+      {showViewCube && (
+        <GizmoHelper alignment="top-right" margin={[62, 68]}>
+          <GizmoViewcube
+            color="#1e293b"
+            strokeColor="#334155"
+            textColor="#e2e8f0"
+            hoverColor="#06b6d4"
+            opacity={0.92}
+          />
+        </GizmoHelper>
+      )}
 
       {showGrid && (
         <Grid

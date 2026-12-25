@@ -265,3 +265,351 @@ def calculate_quote_price(design: Design, manufacturer: Manufacturer) -> Pricing
     details.estimated_lead_time_days = int(pf.get('estimated_lead_time_base_days', 7) // (2 if getattr(design, 'urgency', 'standard') == 'urgent' else 1))
     
     return details
+
+
+# ==============================================================================
+# Interactive What-If Quote Simulator (Read-Only, Zero DB Mutation)
+# ==============================================================================
+
+SIMULATOR_MATERIALS = [
+    {"name": "Aluminum 6061", "density_g_cm3": 2.70, "cost_usd_kg": 7.50, "machinability_mult": 1.00},
+    {"name": "Aluminum 7075", "density_g_cm3": 2.81, "cost_usd_kg": 13.50, "machinability_mult": 1.15},
+    {"name": "Stainless Steel 304", "density_g_cm3": 7.93, "cost_usd_kg": 9.80, "machinability_mult": 1.65},
+    {"name": "Stainless Steel 316", "density_g_cm3": 8.00, "cost_usd_kg": 12.20, "machinability_mult": 1.75},
+    {"name": "Mild Steel 1018", "density_g_cm3": 7.87, "cost_usd_kg": 4.20, "machinability_mult": 1.35},
+    {"name": "Titanium Ti-6Al-4V", "density_g_cm3": 4.43, "cost_usd_kg": 68.00, "machinability_mult": 2.40},
+    {"name": "Brass C360", "density_g_cm3": 8.50, "cost_usd_kg": 14.00, "machinability_mult": 0.90},
+    {"name": "Delrin (Acetal)", "density_g_cm3": 1.41, "cost_usd_kg": 11.00, "machinability_mult": 0.78},
+    {"name": "ABS Plastic", "density_g_cm3": 1.04, "cost_usd_kg": 6.50, "machinability_mult": 0.72},
+    {"name": "Nylon PA6", "density_g_cm3": 1.15, "cost_usd_kg": 9.50, "machinability_mult": 0.82},
+]
+
+SIMULATOR_TOLERANCES = [
+    {"value": "±0.125 mm", "label": "Standard (±0.125 mm)", "mult": 1.00, "qc_usd": 0.0, "extra_days": 0},
+    {"value": "±0.05 mm", "label": "Tight (±0.05 mm)", "mult": 1.15, "qc_usd": 12.0, "extra_days": 1},
+    {"value": "±0.025 mm", "label": "Precision (±0.025 mm)", "mult": 1.35, "qc_usd": 28.0, "extra_days": 2},
+    {"value": "±0.01 mm", "label": "Ultra (±0.01 mm)", "mult": 1.70, "qc_usd": 55.0, "extra_days": 4},
+]
+
+SIMULATOR_FINISHES = [
+    {"value": "As Machined", "label": "As Machined (Ra 3.2 µm)", "min_lot_usd": 0.0, "cost_sq_cm": 0.0, "extra_days": 0},
+    {"value": "Bead Blast", "label": "Bead Blast", "min_lot_usd": 35.0, "cost_sq_cm": 0.025, "extra_days": 1},
+    {"value": "Anodize Type II", "label": "Anodize Type II (Clear/Color)", "min_lot_usd": 85.0, "cost_sq_cm": 0.045, "extra_days": 2},
+    {"value": "Anodize Type III", "label": "Hard Anodize Type III", "min_lot_usd": 125.0, "cost_sq_cm": 0.075, "extra_days": 3},
+    {"value": "Powder Coat", "label": "Powder Coat", "min_lot_usd": 95.0, "cost_sq_cm": 0.055, "extra_days": 3},
+    {"value": "Passivation", "label": "Passivation (Stainless)", "min_lot_usd": 65.0, "cost_sq_cm": 0.02, "extra_days": 1},
+    {"value": "Electropolish", "label": "Electropolish", "min_lot_usd": 110.0, "cost_sq_cm": 0.065, "extra_days": 2},
+]
+
+SIMULATOR_LEAD_TIMES = [
+    {"value": "standard", "label": "Standard", "mult": 1.00, "day_factor": 1.00},
+    {"value": "expedited", "label": "Expedited", "mult": 1.25, "day_factor": 0.65},
+    {"value": "rush", "label": "Rush", "mult": 1.50, "day_factor": 0.40},
+]
+
+
+def _resolve_simulator_material(material_name: str, pf: Dict) -> Dict:
+    name_l = str(material_name or 'Aluminum 6061').lower()
+    mat_props = (pf or {}).get('material_properties', {}) or {}
+    for catalog in SIMULATOR_MATERIALS:
+        if catalog['name'].lower() in name_l or name_l in catalog['name'].lower():
+            resolved = dict(catalog)
+            for k, v in mat_props.items():
+                if k and (k.lower() in name_l or name_l in k.lower()) and isinstance(v, dict):
+                    if v.get('density_g_cm3'):
+                        resolved['density_g_cm3'] = float(v['density_g_cm3'])
+                    if v.get('cost_usd_kg'):
+                        resolved['cost_usd_kg'] = float(v['cost_usd_kg'])
+                    break
+            return resolved
+    # Fallback matching by broad alloy keyword
+    for keyword, fallback_name in (
+        ('titanium', 'Titanium Ti-6Al-4V'),
+        ('7075', 'Aluminum 7075'),
+        ('aluminum', 'Aluminum 6061'),
+        ('aluminium', 'Aluminum 6061'),
+        ('316', 'Stainless Steel 316'),
+        ('stainless', 'Stainless Steel 304'),
+        ('steel', 'Mild Steel 1018'),
+        ('brass', 'Brass C360'),
+        ('delrin', 'Delrin (Acetal)'),
+        ('acetal', 'Delrin (Acetal)'),
+        ('abs', 'ABS Plastic'),
+        ('nylon', 'Nylon PA6'),
+    ):
+        if keyword in name_l:
+            return next(dict(c) for c in SIMULATOR_MATERIALS if c['name'] == fallback_name)
+    return {"name": material_name or "Aluminum 6061", "density_g_cm3": 2.70, "cost_usd_kg": 7.50, "machinability_mult": 1.00}
+
+
+def _resolve_simulator_tolerance(tol_str: str) -> Dict:
+    s = str(tol_str or '').strip().lower()
+    if not s:
+        return SIMULATOR_TOLERANCES[0]
+    for item in SIMULATOR_TOLERANCES:
+        if s == item['value'].lower() or s == item['label'].lower():
+            return item
+    band = fbm_manufacturing_intelligence._parse_tolerance_band_mm(s)
+    if band <= 0.015:
+        return SIMULATOR_TOLERANCES[3]
+    if band <= 0.03:
+        return SIMULATOR_TOLERANCES[2]
+    if band <= 0.06:
+        return SIMULATOR_TOLERANCES[1]
+    return SIMULATOR_TOLERANCES[0]
+
+
+def _resolve_simulator_finish(finish_str: str) -> Dict:
+    s = str(finish_str or '').strip().lower()
+    if not s or 'as machined' in s or 'none' in s:
+        return SIMULATOR_FINISHES[0]
+    for item in SIMULATOR_FINISHES:
+        if s == item['value'].lower() or item['value'].lower() in s or s in item['label'].lower():
+            return item
+    return SIMULATOR_FINISHES[0]
+
+
+def _resolve_simulator_lead_time(tier: str) -> Dict:
+    t = str(tier or 'standard').strip().lower()
+    for item in SIMULATOR_LEAD_TIMES:
+        if item['value'] == t:
+            return item
+    return SIMULATOR_LEAD_TIMES[0]
+
+
+def _compute_simulated_point(
+    *,
+    geom: Dict,
+    pf: Dict,
+    mat: Dict,
+    tol: Dict,
+    fin: Dict,
+    lead: Dict,
+    quantity: int,
+) -> Dict:
+    qty = max(1, int(quantity))
+    volume_cm3 = float(geom.get('volume_cm3') or 1.0)
+    surface_area_cm2 = float(geom.get('surface_area_cm2') or 100.0)
+    stock_info = (geom.get('manufacturing_intelligence') or {}).get('stock_analysis') or {}
+    stock_vol_cm3 = float(
+        stock_info.get('stock_volume_cm3')
+        or geom.get('optimal_stock_volume_cm3')
+        or (volume_cm3 * 1.5)
+    )
+    if stock_vol_cm3 < volume_cm3:
+        stock_vol_cm3 = volume_cm3 * 1.25
+
+    mach_cfg = pf.get('machining', {}) or {}
+    default_min_rate = mach_cfg.get('machining_rate_usd_min')
+    hourly_rate = float(default_min_rate) * 60.0 if default_min_rate is not None else 95.0
+    setup_fee = float(mach_cfg.get('setup_fee_usd', 100.0) or 100.0)
+
+    labor_cfg = pf.get('labor', {}) or {}
+    skilled_rate = float(labor_cfg.get('skilled_rate_hourly', 40.0) or 40.0)
+    efficiency = float(labor_cfg.get('efficiency_factor', 0.85) or 0.85)
+    if efficiency <= 0:
+        efficiency = 0.85
+
+    mat_factors = pf.get('material_factors', {}) or {}
+    scrap = float(mat_factors.get('scrap_rate_percent', 0.05) or 0.05)
+    yield_rate = float(mat_factors.get('yield_rate_percent', 0.95) or 0.95)
+    if yield_rate <= 0:
+        yield_rate = 0.95
+
+    overhead_rate = float((pf.get('overheads') or {}).get('rate_percent', 0.20) or 0.20)
+    margin_rate = float((pf.get('profit_margin') or {}).get('rate_percent', 0.25) or 0.25)
+    dfm_risks = geom.get('dfm_risks') or geom.get('manufacturing_risks') or []
+    risk_rate = float((pf.get('risk_contingency') or {}).get('rate_percent', 0.05) or 0.05) + 0.02 * min(len(dfm_risks), 5)
+
+    # Material cost per unit
+    mass_kg = (stock_vol_cm3 * mat['density_g_cm3']) / 1000.0
+    gross_mass_kg = (mass_kg / yield_rate) * (1.0 + scrap)
+    material_cost_unit = gross_mass_kg * mat['cost_usd_kg']
+
+    # Machining cycle time per unit
+    fbm_ops = geom.get('fbm_operations') or geom.get('operations') or []
+    if fbm_ops:
+        base_min = sum(float(op.get('estimated_time') or 1.0) for op in fbm_ops)
+        thread_surcharge = sum(
+            2.0 for op in fbm_ops
+            if 'thread' in str(op.get('feature_type') or op.get('operation_name') or '').lower()
+            or 'tap' in str(op.get('feature_type') or op.get('operation_name') or '').lower()
+        )
+    else:
+        mrr = float(mach_cfg.get('material_removal_rate_cm3_min', 20.0) or 20.0)
+        if mrr <= 0:
+            mrr = 20.0
+        base_min = max(0.5, (stock_vol_cm3 - volume_cm3) / mrr)
+        thread_surcharge = 0.0
+
+    # Apply material machinability and tolerance speed penalty
+    eff_min = base_min * mat['machinability_mult'] * (1.0 + (tol['mult'] - 1.0) * 0.6)
+    machining_cost_unit = (eff_min / 60.0) * hourly_rate + thread_surcharge
+
+    # Setup amortized across quantity (extra setup multiplier for multi-setup parts)
+    setup_plan = (geom.get('manufacturing_intelligence') or {}).get('setup_plan') or []
+    num_setups = max(1, len(setup_plan) or int((geom.get('fbm_summary') or {}).get('number_of_setups') or 1))
+    total_setup_fee = setup_fee * (1.0 + 0.35 * (num_setups - 1))
+    setup_cost_unit = total_setup_fee / qty
+
+    # Labor
+    labor_hours = ((eff_min / 60.0) * 0.45) + ((0.5 * num_setups) / qty)
+    labor_cost_unit = (labor_hours / efficiency) * skilled_rate
+
+    # Finishing
+    finishing_cost_unit = 0.0
+    if fin['min_lot_usd'] > 0 or fin['cost_sq_cm'] > 0:
+        finishing_cost_unit = (fin['min_lot_usd'] / qty) + (surface_area_cm2 * fin['cost_sq_cm'])
+
+    # QC / Tolerance surcharge
+    qc_cost_unit = (tol['qc_usd'] / max(1, min(qty, 5))) if tol['qc_usd'] > 0 else 0.0
+
+    # Packaging & logistics
+    pkg_cost_unit = float((pf.get('packaging') or {}).get('standard_cost_unit', 2.0) or 2.0)
+    log_cfg = pf.get('logistics') or {}
+    logistics_cost_unit = (float(log_cfg.get('base_fee_usd', 0.0) or 0.0) / qty) + mass_kg * float(log_cfg.get('cost_per_kg', 5.0) or 5.0)
+
+    # Direct, Overhead, Margin, Risk & Lead-Time Tier
+    direct_cost = material_cost_unit + machining_cost_unit + setup_cost_unit + labor_cost_unit + finishing_cost_unit
+    overhead_cost_unit = direct_cost * overhead_rate
+    subtotal = direct_cost + overhead_cost_unit + qc_cost_unit + pkg_cost_unit + logistics_cost_unit
+
+    margin_risk_unit = subtotal * (margin_rate + risk_rate)
+    before_urgency = subtotal + margin_risk_unit
+    urgency_cost_unit = before_urgency * (lead['mult'] - 1.0)
+    unit_price = max(0.01, before_urgency + urgency_cost_unit)
+    total_price = round(unit_price * qty, 2)
+
+    base_days = int(pf.get('estimated_lead_time_base_days', 7) or 7)
+    raw_days = (base_days + tol['extra_days'] + fin['extra_days'] + max(0, num_setups - 1)) * lead['day_factor']
+    # Larger runs add slight schedule buffer
+    if qty >= 50:
+        raw_days += 2
+    elif qty >= 25:
+        raw_days += 1
+    est_days = max(2, int(round(raw_days)))
+
+    return {
+        "quantity": qty,
+        "unit_price_usd": round(unit_price, 2),
+        "total_price_usd": total_price,
+        "estimated_lead_time_days": est_days,
+        "breakdown_per_unit": {
+            "material": round(material_cost_unit, 2),
+            "machining": round(machining_cost_unit, 2),
+            "setup": round(setup_cost_unit, 2),
+            "labor": round(labor_cost_unit, 2),
+            "finishing": round(finishing_cost_unit, 2),
+            "qc_tolerance": round(qc_cost_unit, 2),
+            "overhead_logistics": round(overhead_cost_unit + pkg_cost_unit + logistics_cost_unit, 2),
+            "margin_risk": round(margin_risk_unit, 2),
+            "urgency": round(urgency_cost_unit, 2),
+        },
+        "breakdown_total": {
+            "material": round(material_cost_unit * qty, 2),
+            "machining": round(machining_cost_unit * qty, 2),
+            "setup": round(setup_cost_unit * qty, 2),
+            "labor": round(labor_cost_unit * qty, 2),
+            "finishing": round(finishing_cost_unit * qty, 2),
+            "qc_tolerance": round(qc_cost_unit * qty, 2),
+            "overhead_logistics": round((overhead_cost_unit + pkg_cost_unit + logistics_cost_unit) * qty, 2),
+            "margin_risk": round(margin_risk_unit * qty, 2),
+            "urgency": round(urgency_cost_unit * qty, 2),
+        },
+    }
+
+
+def simulate_quote_what_if(
+    design: Design,
+    manufacturer: Manufacturer = None,
+    *,
+    material: str = None,
+    quantity: int = None,
+    tolerances: str = None,
+    surface_finish: str = None,
+    lead_time_tier: str = 'standard',
+    baseline_quote_usd: float = None,
+) -> Dict:
+    """
+    Read-only interactive What-If quote simulator for Smart View.
+    Never mutates Design or Quote rows.
+    """
+    geom = design.geometric_data or {}
+    caps = (manufacturer.capabilities or {}) if manufacturer is not None else {}
+    pf = caps.get('pricing_factors', {}) or {}
+    mfg_name = (
+        getattr(manufacturer, 'company_name', None)
+        or (getattr(getattr(manufacturer, 'user', None), 'email', None))
+        or "Standard CNC Shop Estimate"
+    )
+
+    eff_material = material or getattr(design, 'material', None) or "Aluminum 6061"
+    eff_qty = max(1, int(quantity if quantity is not None else (getattr(design, 'quantity', 1) or 1)))
+    eff_tol = tolerances if tolerances is not None else (getattr(design, 'tolerances', None) or "±0.125 mm")
+    eff_finish = surface_finish if surface_finish is not None else (getattr(design, 'surface_finish', None) or "As Machined")
+    eff_lead = str(lead_time_tier or 'standard').lower()
+
+    mat = _resolve_simulator_material(eff_material, pf)
+    tol = _resolve_simulator_tolerance(eff_tol)
+    fin = _resolve_simulator_finish(eff_finish)
+    lead = _resolve_simulator_lead_time(eff_lead)
+
+    current = _compute_simulated_point(
+        geom=geom, pf=pf, mat=mat, tol=tol, fin=fin, lead=lead, quantity=eff_qty
+    )
+
+    # Quantity price-break curve
+    break_qtys = sorted({1, 5, 10, 25, 50, 100, eff_qty})
+    single_unit_price = _compute_simulated_point(
+        geom=geom, pf=pf, mat=mat, tol=tol, fin=fin, lead=lead, quantity=1
+    )["unit_price_usd"]
+    quantity_breaks = []
+    for bq in break_qtys:
+        pt = _compute_simulated_point(
+            geom=geom, pf=pf, mat=mat, tol=tol, fin=fin, lead=lead, quantity=bq
+        )
+        savings_pct = round(max(0.0, (1.0 - (pt["unit_price_usd"] / single_unit_price)) * 100.0), 1) if single_unit_price > 0 else 0.0
+        quantity_breaks.append({
+            "quantity": bq,
+            "unit_price_usd": pt["unit_price_usd"],
+            "total_price_usd": pt["total_price_usd"],
+            "estimated_lead_time_days": pt["estimated_lead_time_days"],
+            "savings_percent": savings_pct,
+        })
+
+    delta_usd = None
+    delta_percent = None
+    baseline_val = None
+    if baseline_quote_usd is not None:
+        try:
+            baseline_val = round(float(baseline_quote_usd), 2)
+            if baseline_val > 0:
+                delta_usd = round(current["total_price_usd"] - baseline_val, 2)
+                delta_percent = round((delta_usd / baseline_val) * 100.0, 1)
+        except (TypeError, ValueError):
+            baseline_val = None
+
+    return {
+        "inputs": {
+            "material": mat["name"],
+            "quantity": eff_qty,
+            "tolerances": tol["value"],
+            "surface_finish": fin["value"],
+            "lead_time_tier": lead["value"],
+        },
+        "manufacturer_name": mfg_name,
+        "unit_price_usd": current["unit_price_usd"],
+        "total_price_usd": current["total_price_usd"],
+        "estimated_lead_time_days": current["estimated_lead_time_days"],
+        "baseline_quote_usd": baseline_val,
+        "delta_usd": delta_usd,
+        "delta_percent": delta_percent,
+        "breakdown_per_unit": current["breakdown_per_unit"],
+        "breakdown_total": current["breakdown_total"],
+        "quantity_breaks": quantity_breaks,
+        "available_materials": [m["name"] for m in SIMULATOR_MATERIALS],
+        "available_tolerances": [{"value": t["value"], "label": t["label"]} for t in SIMULATOR_TOLERANCES],
+        "available_finishes": [{"value": f["value"], "label": f["label"]} for f in SIMULATOR_FINISHES],
+        "available_lead_times": [{"value": lt["value"], "label": lt["label"]} for lt in SIMULATOR_LEAD_TIMES],
+    }
+

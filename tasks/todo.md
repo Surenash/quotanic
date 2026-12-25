@@ -1,3 +1,29 @@
+# Tier 1 Smart View Quick Wins
+
+## Phase 1: Backend (Edges, Machinist DFM Traps, Setups/Stock & What-If Simulator)
+- [x] `designs/feature_mesh.py`: export crisp B-Rep edge segments (`version: 2`, `edges`, `edge_segment_count`) via `PolygonOnTriangulation` / `Polygon3D`
+- [x] `designs/fbm_integration.py` & `designs/serializers.py`: forward optional `radius`, `slot_width`, `slot_depth`, `head_width`
+- [x] `designs/fbm_manufacturing_intelligence.py` & `designs/tasks.py`: add `compute_setups_and_stock()`, 12 machinist DFM traps with `metric_label`, wire `setup_plan`/`stock_analysis` & `number_of_setups`
+- [x] `quotes/pricing.py`, `designs/views.py`, `designs/urls.py`: add `simulate_quote_what_if()` and `POST /api/designs/<id>/simulate-quote/`
+
+## Phase 2: 3D Viewer Upgrades
+- [x] `types/types.ts` & `utils/api.ts`: add `UnitSystem`, `SectionPlaneState`, `MeasurementItem`, `edges` on `FeatureMeshMap`, `simulateDesignQuote()`
+- [x] `components/Viewer/Viewer.tsx`: enable `localClippingEnabled` and forward Tier 1 viewer props
+- [x] `components/Viewer/Scene.tsx`: `GizmoViewcube`, section/clipping plane + guide quad, 3D raw stock bounding box with dimension labels
+- [x] `components/Viewer/Model.tsx`: crisp B-Rep edge `<lineSegments>` (with `EdgesGeometry` fallback), clipping planes on materials, 3D 2-point measurement pins/line/labels
+
+## Phase 3: Smart View UI & Quote Simulator
+- [x] `pages/SmartViewPage/types.ts` & `featureUtils.ts`: add Tier 1 types & `mm`/`in` unit formatters
+- [x] `pages/SmartViewPage/LeftFeaturePanel.tsx`: multi-select checkboxes across Setups/Categories/Features/Ops/DFM + collapsible Machining Setups section + DFM `metric_label` badges
+- [x] Create `pages/SmartViewPage/QuoteSimulatorPanel.tsx` & wire into `RightInsightsPanel.tsx` (COST + SPECS Raw Stock & Cut Volume card)
+- [x] `pages/SmartViewPage/FeatureDetailDrawer.tsx` & `index.tsx`: `mm | in` toggle, bottom HUD (`Edges`, `Section`, `Measure`, `Stock`), Canvas Live HUD card, multi-select highlight orchestration
+
+## Phase 4–5: Test, Build, Deploy & Verify Live
+- [x] Extend `designs/test_smart_view.py`, run `py_compile`, Django tests, `tsc --noEmit` on touched files, `npm run build`, commit & push
+- [ ] Deploy EC2 `web`/`celery` & Amplify `dist.zip`, backfill `c50cc956-b323-4b73-b478-0a06864187ca`, verify live HTTPS & S3 v2 edge parity
+
+---
+
 # Smart View & FBM Feature Recognition Fixes
 
 - [x] Create `manfacquot/FBM/brep_utils.py` (topology index, concavity, coaxial/axial clustering, normal/span/metrics helpers)

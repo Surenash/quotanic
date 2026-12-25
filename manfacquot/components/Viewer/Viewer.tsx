@@ -2,7 +2,17 @@ import React, { Suspense, useState, useCallback, useRef } from 'react';
 import { Canvas } from '@react-three/fiber';
 import Scene from './Scene';
 import Loader from './Loader';
-import { ViewPreset, SupportedExtensions, FeatureMeshMap, ViewerColorMode, CameraFocusTarget } from '../../types/types';
+import {
+  ViewPreset,
+  SupportedExtensions,
+  FeatureMeshMap,
+  ViewerColorMode,
+  CameraFocusTarget,
+  UnitSystem,
+  SectionPlaneState,
+  MeasurementItem,
+  MeasurementPoint,
+} from '../../types/types';
 import * as Icons from './Icons';
 
 interface ViewerProps {
@@ -27,6 +37,18 @@ interface ViewerProps {
   focusTarget?: CameraFocusTarget | null;
   onFeatureClick?: (featureId: number | null) => void;
   onFeatureHover?: (featureId: number | null) => void;
+  // Tier 1 CAD tools
+  showEdges?: boolean;
+  showViewCube?: boolean;
+  showStockBox?: boolean;
+  stockBoxMm?: [number, number, number] | null;
+  sectionPlane?: SectionPlaneState;
+  measureMode?: boolean;
+  measurements?: MeasurementItem[];
+  pendingMeasurePoint?: MeasurementPoint | null;
+  onMeasurePointClick?: (point: MeasurementPoint) => void;
+  onRemoveMeasurement?: (id: string) => void;
+  unitSystem?: UnitSystem;
 }
 
 // Sidebar Panel Types
@@ -54,6 +76,17 @@ const Viewer: React.FC<ViewerProps> = ({
   focusTarget,
   onFeatureClick,
   onFeatureHover,
+  showEdges = false,
+  showViewCube = false,
+  showStockBox = false,
+  stockBoxMm = null,
+  sectionPlane,
+  measureMode = false,
+  measurements,
+  pendingMeasurePoint = null,
+  onMeasurePointClick,
+  onRemoveMeasurement,
+  unitSystem = 'mm',
 }) => {
   // --- STATE ---
   const [activePanel, setActivePanel] = useState<PanelType>(null);
@@ -315,7 +348,11 @@ const Viewer: React.FC<ViewerProps> = ({
               gl={{ 
                   preserveDrawingBuffer: onLoadComplete ? true : !lowQuality, 
                   antialias: !lowQuality,
-                  powerPreference: lowQuality ? 'low-power' : 'high-performance'
+                  powerPreference: lowQuality ? 'low-power' : 'high-performance',
+                  localClippingEnabled: true,
+              }}
+              onCreated={({ gl }) => {
+                gl.localClippingEnabled = true;
               }}
               dpr={lowQuality ? 1 : [1, 2]}
             >
@@ -344,6 +381,17 @@ const Viewer: React.FC<ViewerProps> = ({
                 focusTarget={focusTarget}
                 onFeatureClick={onFeatureClick}
                 onFeatureHover={onFeatureHover}
+                showEdges={showEdges}
+                showViewCube={showViewCube}
+                showStockBox={showStockBox}
+                stockBoxMm={stockBoxMm}
+                sectionPlane={sectionPlane}
+                measureMode={measureMode}
+                measurements={measurements}
+                pendingMeasurePoint={pendingMeasurePoint}
+                onMeasurePointClick={onMeasurePointClick}
+                onRemoveMeasurement={onRemoveMeasurement}
+                unitSystem={unitSystem}
               />
             </Canvas>
           </Suspense>

@@ -8,6 +8,7 @@ import {
   ShieldCheck,
   Wrench,
 } from 'lucide-react';
+import { UnitSystem } from '../../types/types';
 import {
   ActiveSelection,
   CriticalDimension,
@@ -19,6 +20,8 @@ import {
 import {
   CATEGORY_MAP,
   classifyFeatureCategory,
+  formatArea,
+  formatLength,
   formatOrientation,
   formatPrimaryDimension,
   getDifficultyColor,
@@ -38,6 +41,7 @@ interface FeatureDetailDrawerProps {
   overallDifficultyScore: number;
   estimatedMachiningHours: number;
   setupCount: number;
+  unitSystem: UnitSystem;
   onSelect: (selection: ActiveSelection, shouldFocus?: boolean) => void;
 }
 
@@ -54,6 +58,7 @@ export const FeatureDetailDrawer: React.FC<FeatureDetailDrawerProps> = ({
   overallDifficultyScore,
   estimatedMachiningHours,
   setupCount,
+  unitSystem,
   onSelect,
 }) => {
   const featureById = React.useMemo(() => {
@@ -85,6 +90,9 @@ export const FeatureDetailDrawer: React.FC<FeatureDetailDrawerProps> = ({
     }
     if (activeSelection.kind === 'pattern') {
       return `Pattern #${activeSelection.patternId + 1} (${activeSelection.featureIds.length} features)`;
+    }
+    if (activeSelection.kind === 'setup') {
+      return `Setup ${activeSelection.setup.setup_number}: ${activeSelection.setup.name} (${activeSelection.featureIds.length} features)`;
     }
     if (activeSelection.kind === 'warning') {
       return `DFM Warning: ${activeSelection.title}`;
@@ -190,19 +198,19 @@ export const FeatureDetailDrawer: React.FC<FeatureDetailDrawerProps> = ({
                     <div style={colHeaderStyle}>
                       <Ruler size={12} color="#06b6d4" /> GEOMETRY & ORIENTATION
                     </div>
-                    <MetricRow label="Dimension" value={formatPrimaryDimension(selectedFeature)} />
+                    <MetricRow label="Dimension" value={formatPrimaryDimension(selectedFeature, unitSystem)} />
                     <MetricRow
                       label="Area / Vol"
                       value={
                         typeof selectedFeature.area === 'number'
-                          ? `${selectedFeature.area.toFixed(1)} mm²`
+                          ? formatArea(selectedFeature.area, unitSystem)
                           : 'N/A'
                       }
                     />
                     <MetricRow label="Orientation" value={formatOrientation(selectedFeature.orientation)} />
                     <MetricRow label="Access" value={selectedFeature.accessibility || 'Top'} />
                     {typeof selectedFeature.shoulder_diameter === 'number' && selectedFeature.shoulder_diameter > 0 && (
-                      <MetricRow label="Shoulder Ø" value={`Ø${selectedFeature.shoulder_diameter.toFixed(1)}mm`} />
+                      <MetricRow label="Shoulder Ø" value={`Ø${formatLength(selectedFeature.shoulder_diameter, unitSystem)}`} />
                     )}
                     {typeof selectedFeature.sink_angle === 'number' && selectedFeature.sink_angle > 0 && (
                       <MetricRow label="Sink Angle" value={`${selectedFeature.sink_angle.toFixed(0)}°`} />

@@ -300,6 +300,11 @@ class FBMFeatureSerializer(serializers.Serializer):
     sink_angle = serializers.FloatField(required=False)
     # Boss/protrusion
     height = serializers.FloatField(required=False)
+    # Optional fillet/groove radius and slot dimensions
+    radius = serializers.FloatField(allow_null=True, required=False)
+    slot_width = serializers.FloatField(allow_null=True, required=False)
+    slot_depth = serializers.FloatField(allow_null=True, required=False)
+    head_width = serializers.FloatField(allow_null=True, required=False)
 
 
 class FBMOperationSerializer(serializers.Serializer):
