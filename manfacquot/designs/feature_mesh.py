@@ -120,7 +120,7 @@ def _extract_brep_edge_segments(
 
             unique_faces = []
             seen_face_ids = set()
-            for adj in _iter_occ_shape_list(edge_face_map.FindFromKey(edge_idx)):
+            for adj in _iter_occ_shape_list(edge_face_map.FindFromIndex(edge_idx)):
                 f_id = face_map.FindIndex(adj)
                 if f_id > 0 and f_id not in seen_face_ids:
                     seen_face_ids.add(f_id)
