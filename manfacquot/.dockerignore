@@ -25,3 +25,13 @@ coverage.xml
 node_modules
 build
 *.egg-info
+postgres_data
+media
+dist
+venv2
+.env
+.env.*
+!.env.example
+docker-compose.sslip.yml
+docker-compose.http.yml
+nginx/ssl.sslip.conf.template
