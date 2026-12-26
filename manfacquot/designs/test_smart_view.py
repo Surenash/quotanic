@@ -498,13 +498,102 @@ class SmartViewFBMRegressionTests(TestCase):
             ],
         }
         report = fbm_manufacturing_intelligence.generate_comprehensive_analysis(gd, "Steel 4140", 1, tolerances="±0.01mm")
-        warn_ids = {w["id"] for w in report["manufacturing_difficulty"]["dfm_warnings"]}
-        self.assertIn("grinding_stock", warn_ids)
-        self.assertIn("heat_treatment", warn_ids)
-        self.assertIn("taper_grinding", warn_ids)
-        self.assertIn("integral_pull_stud", warn_ids)
+        warnings_by_id = {w["id"]: w for w in report["manufacturing_difficulty"]["dfm_warnings"]}
+        for wid in ("grinding_stock", "heat_treatment", "taper_grinding"):
+            self.assertIn(wid, warnings_by_id)
+            self.assertEqual(sorted(warnings_by_id[wid]["feature_ids"]), [0, 1])
+            self.assertTrue(warnings_by_id[wid].get("metric_label"))
+        self.assertIn("integral_pull_stud", warnings_by_id)
+        self.assertEqual(sorted(warnings_by_id["integral_pull_stud"]["feature_ids"]), [2, 3])
+        self.assertTrue(warnings_by_id["integral_pull_stud"].get("metric_label"))
         setups = report["advanced_insights"]["setup_summary"]
         self.assertEqual([s["setup"] for s in setups], [1, 2])
+
+    def test_calculate_quote_price_handles_none_feature_type_mill_turn_ops(self):
+        import json
+        from decimal import Decimal
+        from accounts.models import Manufacturer
+        from designs.models import Design
+        from quotes.pricing import calculate_quote_price
+
+        customer = User.objects.create_user(email="mt_cust@quotanic.com", password="Password123!", role=UserRole.CUSTOMER)
+        mfg_user = User.objects.create_user(email="mt_mfg@quotanic.com", password="Password123!", role=UserRole.MANUFACTURER)
+        mfg = Manufacturer.objects.create(
+            user=mfg_user,
+            capabilities={
+                "selected_materials": ["Steel 4140", "Aluminum 6061"],
+                "pricing_factors": {
+                    "material_properties": {
+                        "Steel 4140": {"density_g_cm3": 7.85, "cost_usd_kg": 8.0},
+                        "Aluminum 6061": {"density_g_cm3": 2.70, "cost_usd_kg": 7.5},
+                    },
+                    "machining": {"material_removal_rate_cm3_min": 20.0, "rates": {"CNC Turning": 1.5, "CNC Milling": 1.4}},
+                    "labor": {"skilled_rate_hourly": 45.0, "efficiency_factor": 0.9},
+                    "material_factors": {"yield_rate_percent": 0.95, "scrap_rate_percent": 0.05},
+                    "overheads": {"rate_percent": 0.15},
+                    "profit_margin": {"rate_percent": 0.25},
+                    "risk_contingency": {"rate_percent": 0.05},
+                },
+            },
+        )
+        design = Design.objects.create(
+            customer=customer,
+            design_name="MT Holder",
+            material="Steel 4140",
+            quantity=1,
+            s3_file_key="designs/mt.step",
+            geometric_data={
+                "volume_cm3": 25.0,
+                "bbox_mm": [30.0, 90.0, 30.0],
+                "surface_area_cm2": 95.0,
+                "fbm_features": [
+                    {"feature_id": 0, "feature_type": "External Thread", "diameter": 18.0, "depth": 10.5},
+                ],
+                "fbm_operations": [
+                    {
+                        "operation_id": 1,
+                        "operation_name": "Face Raw Ø30.0mm Bar Stock (Establish Z0)",
+                        "feature_id": None,
+                        "feature_type": None,
+                        "strategy": "Facing",
+                        "tool_type": "OD Turning Insert (Rough)",
+                        "tool_diameter": 12.0,
+                        "estimated_time": 0.36,
+                        "setup_required": 1,
+                    },
+                    {
+                        "operation_id": 2,
+                        "operation_name": "Single-Point External Thread Ø18.0×0.3175mm",
+                        "feature_id": 0,
+                        "feature_type": "External Thread",
+                        "strategy": "Thread Turning",
+                        "tool_type": "Single-Point External Threading Insert",
+                        "tool_diameter": 12.0,
+                        "estimated_time": 1.2,
+                        "setup_required": 1,
+                    },
+                    {
+                        "operation_id": 3,
+                        "operation_name": "Part Off / Transfer to Sub-Spindle",
+                        "feature_id": None,
+                        "feature_type": None,
+                        "strategy": "Sub-Spindle Transfer",
+                        "tool_type": "Parting Tool",
+                        "tool_diameter": 3.0,
+                        "estimated_time": 0.5,
+                        "setup_required": 1,
+                    },
+                ],
+            },
+        )
+        details = calculate_quote_price(design, mfg)
+        self.assertEqual(details.errors, [])
+        self.assertGreater(details.price_usd, Decimal("0"))
+        seqs = json.loads(details.calculation_details["feature_sequences"])
+        self.assertIn("Setup & Parting", seqs)
+        self.assertNotIn("Feature #None", seqs)
+        self.assertIn("Face Raw", seqs["Setup & Parting"])
+        self.assertIn("Transfer to Sub-Spindle", seqs["Setup & Parting"])
 
 
 class Tier1SmartViewTests(TestCase):

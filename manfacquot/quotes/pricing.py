@@ -130,11 +130,13 @@ def calculate_quote_price(design: Design, manufacturer: Manufacturer) -> Pricing
             total_estimated_min += t_min
             op_cost = (t_min / Decimal("60")) * hourly_rate
             
-            op_label = op.get('operation_name') or op.get('name', 'Step')
-            f_type = op.get('feature_type', op_label)
-            f_id = str(op.get('feature_id', 'unknown'))
-            
-            if 'Thread' in f_type or 'Tap' in f_type: op_cost += Decimal("2.0")
+            op_label = str(op.get('operation_name') or op.get('name') or 'Step')
+            f_type = str(op.get('feature_type') or op_label)
+            raw_fid = op.get('feature_id')
+            f_id = str(raw_fid) if raw_fid is not None else 'general'
+
+            if 'Thread' in f_type or 'Tap' in f_type or 'Thread' in op_label:
+                op_cost += Decimal("2.0")
             
             total_machining_cost += op_cost
             process_steps.append({
@@ -147,6 +149,9 @@ def calculate_quote_price(design: Design, manufacturer: Manufacturer) -> Pricing
             ops_by_feat[f_id].append(op_label)
 
         for fid, ops in ops_by_feat.items():
+            if fid == 'general':
+                feature_sequences["Setup & Parting"] = " -> ".join(ops)
+                continue
             fname = "Feature"
             for f in fbm_feats:
                 if str(f.get('feature_id')) == fid:

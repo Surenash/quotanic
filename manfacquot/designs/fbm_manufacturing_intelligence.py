@@ -1467,30 +1467,34 @@ class FBMManufacturingIntelligence:
         ]
         if ext_tapers and int_bores_or_tapers:
             taper_ids = [int(f['feature_id']) for f in ext_tapers + int_bores_or_tapers if f.get('feature_id') is not None]
-            _add_driver(
-                'grinding_stock',
-                'Leave Grinding Stock (+0.2–0.3 mm/side)',
-                'high',
-                'Steep-taper tool-holder geometry requires AT3 taper accuracy and <0.005mm runout that turning alone cannot hold.',
-                'Leave +0.2–0.3 mm/side grinding allowance on external steep taper, flange datum face, and internal bore/taper.',
-                taper_ids[0] if taper_ids else None,
-            )
-            _add_driver(
-                'heat_treatment',
-                'Heat Treatment Required (58–62 HRC)',
-                'high',
-                'Precision tool holders require case/through hardening (58–62 HRC) prior to finish grinding.',
-                'Schedule heat treatment after rough/semi-finish machining and before final cylindrical/taper grinding.',
-                taper_ids[0] if taper_ids else None,
-            )
-            _add_driver(
-                'taper_grinding',
-                'Cylindrical & Taper Grinding Required',
-                'high',
-                'External steep taper and coaxial internal bore/taper must be finish ground post-heat-treat to meet concentricity and taper fit.',
-                'Add OD cylindrical, flange face, and ID/OD steep-taper grinding operations to the routing.',
-                taper_ids[0] if taper_ids else None,
-            )
+            for fid in (taper_ids or [None]):
+                _add_driver(
+                    'grinding_stock',
+                    'Leave Grinding Stock (+0.2–0.3 mm/side)',
+                    'high',
+                    'Steep-taper tool-holder geometry requires AT3 taper accuracy and <0.005mm runout that turning alone cannot hold.',
+                    'Leave +0.2–0.3 mm/side grinding allowance on external steep taper, flange datum face, and internal bore/taper.',
+                    fid,
+                    metric_label='+0.2–0.3 mm/side',
+                )
+                _add_driver(
+                    'heat_treatment',
+                    'Heat Treatment Required (58–62 HRC)',
+                    'high',
+                    'Precision tool holders require case/through hardening (58–62 HRC) prior to finish grinding.',
+                    'Schedule heat treatment after rough/semi-finish machining and before final cylindrical/taper grinding.',
+                    fid,
+                    metric_label='58–62 HRC',
+                )
+                _add_driver(
+                    'taper_grinding',
+                    'Cylindrical & Taper Grinding Required',
+                    'high',
+                    'External steep taper and coaxial internal bore/taper must be finish ground post-heat-treat to meet concentricity and taper fit.',
+                    'Add OD cylindrical, flange face, and ID/OD steep-taper grinding operations to the routing.',
+                    fid,
+                    metric_label=f'{len(ext_tapers)} OD + {len(int_bores_or_tapers)} ID',
+                )
             # Detect integral pull stud (small stepped external boss/neck <= 12mm on same part)
             small_bosses = [
                 f for f in features
@@ -1498,14 +1502,17 @@ class FBMManufacturingIntelligence:
                 and 0.0 < float(f.get('diameter') or 0.0) <= 12.0
             ]
             if len(small_bosses) >= 2:
-                _add_driver(
-                    'integral_pull_stud',
-                    'Integral Pull Stud Detected (DFM Review)',
-                    'medium',
-                    'Machining a small pull stud integrally from bar stock increases scrap risk and precludes replacing worn retention knobs.',
-                    'Consider machining the holder with an internal threaded tail for a replaceable screwed-in pull stud.',
-                    int(small_bosses[0]['feature_id']) if small_bosses[0].get('feature_id') is not None else None,
-                )
+                small_boss_ids = [int(b['feature_id']) for b in small_bosses if b.get('feature_id') is not None]
+                for fid in (small_boss_ids or [None]):
+                    _add_driver(
+                        'integral_pull_stud',
+                        'Integral Pull Stud Detected (DFM Review)',
+                        'medium',
+                        'Machining a small pull stud integrally from bar stock increases scrap risk and precludes replacing worn retention knobs.',
+                        'Consider machining the holder with an internal threaded tail for a replaceable screwed-in pull stud.',
+                        fid,
+                        metric_label=f'{len(small_bosses)} boss(es) ≤12mm',
+                    )
 
         avg_score = sum(scores) / len(scores) if scores else 2.0
         peak_score = max(scores) if scores else 2.0

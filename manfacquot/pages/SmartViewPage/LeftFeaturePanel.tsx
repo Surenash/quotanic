@@ -468,9 +468,11 @@ export const LeftFeaturePanel: React.FC<LeftFeaturePanelProps> = ({
                             style={{ accentColor: '#facc15', cursor: 'pointer', margin: 0, flexShrink: 0 }}
                           />
                           <div style={{ minWidth: 0, flex: 1 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '10.5px', fontWeight: 700, color: '#f1f5f9' }}>
-                              <span>Setup {s.setup_number}</span>
-                              <span style={{ fontSize: '8.5px', fontWeight: 700, padding: '1px 5px', borderRadius: '4px', backgroundColor: 'rgba(56,189,248,0.15)', color: '#7dd3fc' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '10.5px', fontWeight: 700, color: '#f1f5f9', minWidth: 0 }}>
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {s.name && s.name.startsWith('Setup') ? s.name : `Setup ${s.setup_number}`}
+                              </span>
+                              <span style={{ fontSize: '8.5px', fontWeight: 700, padding: '1px 5px', borderRadius: '4px', backgroundColor: 'rgba(56,189,248,0.15)', color: '#7dd3fc', flexShrink: 0 }}>
                                 {s.axis_label}
                               </span>
                             </div>
