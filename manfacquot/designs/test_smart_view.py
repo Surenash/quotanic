@@ -406,7 +406,105 @@ class SmartViewFBMRegressionTests(TestCase):
         self.assertEqual(fbm_manufacturing_intelligence._classify_feature_category("Tapered Hole"), "Holes & Bores")
         self.assertEqual(fbm_manufacturing_intelligence._classify_feature_category("Chamfer"), "Fillets & Chamfers")
         self.assertEqual(fbm_manufacturing_intelligence._classify_feature_category("Keyway"), "Slots & Grooves")
+        self.assertEqual(fbm_manufacturing_intelligence._classify_feature_category("Open Flat"), "Slots & Grooves")
         self.assertEqual(fbm_manufacturing_intelligence._classify_feature_category("Circular Groove (O-Ring)"), "Slots & Grooves")
+
+    def test_mill_turn_planner_enforces_all_invariants(self):
+        import os
+        import sys
+        from types import SimpleNamespace
+
+        fbm_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "FBM")
+        if fbm_dir not in sys.path:
+            sys.path.insert(0, fbm_dir)
+        from FBM_core import MachiningStrategy, ToolType
+        from mill_turn_planner import MillTurnProcessPlanner
+
+        class _EnumLike:
+            def __init__(self, val):
+                self.value = val
+
+        def _f(fid, ftype, center, axis=(0.0, 1.0, 0.0), dia=0.0, depth=0.0, width=0.0, area=100.0, is_ext=True, **kw):
+            geom = {"center": center, "axis": axis, "is_external": is_ext}
+            if "min_diameter" in kw:
+                geom["min_diameter"] = kw.pop("min_diameter")
+            if "is_standard_thread" in kw:
+                geom["is_standard_thread"] = kw.pop("is_standard_thread")
+            if "semi_angle_deg" in kw:
+                geom["semi_angle_deg"] = kw.pop("semi_angle_deg")
+            return SimpleNamespace(
+                feature_id=fid,
+                feature_type=_EnumLike(ftype),
+                geometry=geom,
+                diameter=dia,
+                depth=depth,
+                width=width,
+                area=area,
+                orientation={"x": axis[0], "y": axis[1], "z": axis[2]},
+                **kw,
+            )
+
+        feats = [
+            _f(0, "External Thread", (0.0, 5.2, 0.0), dia=18.0, depth=10.5, thread_pitch=0.3175, thread_type="Ø18.0×0.3175mm (80 TPI - Custom)", is_standard_thread=False),
+            _f(1, "Circular Boss", (0.0, 19.0, 0.0), dia=22.5, depth=10.0, area=385.0),
+            _f(2, "Through Hole", (0.0, 25.0, 0.0), dia=16.0, depth=50.0, is_ext=False, area=2500.0),
+            _f(3, "Tapered Hole", (0.0, 63.0, 0.0), dia=16.0, depth=26.0, is_ext=False, min_diameter=10.5, semi_angle_deg=6.0, sink_angle=12.0),
+            _f(4, "Circular Boss", (0.0, 26.0, 0.0), dia=30.0, depth=4.0, area=377.0),
+            _f(5, "Circular Groove (O-Ring)", (0.0, 32.5, 0.0), dia=24.0, width=3.0, depth=3.0, area=223.0),
+            _f(6, "Circular Boss", (0.0, 39.0, 0.0), dia=30.0, depth=4.0, area=377.0),
+            _f(7, "Turned Taper", (0.0, 58.5, 0.0), dia=22.5, depth=35.0, min_diameter=13.0, semi_angle_deg=7.73, sink_angle=15.5, area=1969.0),
+            _f(8, "Chamfer", (0.0, 86.5, 0.0), dia=8.0, depth=1.0, width=1.0),
+            _f(9, "Circular Boss", (0.0, 83.5, 0.0), dia=6.0, depth=5.0, area=94.0),
+            _f(10, "Open Flat", (0.0, 19.0, 8.5), axis=(0.0, 0.0, 1.0), width=10.0, length=10.0, depth=3.0, is_ext=True),
+            _f(11, "Tapered Hole", (11.0, 31.954, 0.0), axis=(1.0, 0.0, 0.0), dia=2.0, depth=2.5, is_ext=False, semi_angle_deg=10.0, sink_angle=20.0),
+        ]
+        planner = MillTurnProcessPlanner(feats)
+        ops = planner.build_plan()
+        self.assertEqual(planner.num_setups, 2)
+        self.assertTrue(all(op.tool_diameter > 0.0 for op in ops))
+        # No boring bar on external features
+        for op in ops:
+            if op.tool_type == ToolType.BORING_BAR:
+                for fid in op.feature_ids:
+                    self.assertFalse(planner.meta[fid]["is_external"])
+        # Both setups start with Facing
+        self.assertEqual([o for o in ops if o.setup_required == 1][0].strategy, MachiningStrategy.FACING)
+        self.assertEqual([o for o in ops if o.setup_required == 2][0].strategy, MachiningStrategy.FACING)
+        # External thread uses single-point threading insert
+        thr_ops = [o for o in ops if o.strategy == MachiningStrategy.THREAD_TURNING]
+        self.assertEqual(len(thr_ops), 1)
+        self.assertEqual(thr_ops[0].tool_type, ToolType.OD_THREADING_INSERT)
+        # Open flat uses rigid >= 6mm end mill
+        flat_ops = [o for o in ops if "Open Flat" in o.operation_name]
+        self.assertTrue(flat_ops and all(o.tool_diameter >= 6.0 for o in flat_ops))
+        # Single cross-drill op for radial tapered hole
+        cross_ops = [o for o in ops if o.strategy == MachiningStrategy.CROSS_DRILLING]
+        self.assertEqual(len(cross_ops), 1)
+
+    def test_intelligence_emits_tool_holder_secondary_process_flags(self):
+        gd = {
+            "volume_cm3": 25.0,
+            "bbox_mm": [30.0, 90.0, 30.0],
+            "surface_area_cm2": 95.0,
+            "fbm_features": [
+                {"feature_id": 0, "feature_type": "Turned Taper", "diameter": 22.5, "depth": 35.0},
+                {"feature_id": 1, "feature_type": "Through Hole", "diameter": 16.0, "depth": 50.0},
+                {"feature_id": 2, "feature_type": "Circular Boss", "diameter": 6.0, "depth": 5.0},
+                {"feature_id": 3, "feature_type": "Circular Boss", "diameter": 8.0, "depth": 2.0},
+            ],
+            "fbm_operations": [
+                {"operation_id": 1, "strategy": "Facing", "tool_type": "OD Turning Insert (Rough)", "tool_diameter": 12.0, "estimated_time": 0.4, "setup": 1},
+                {"operation_id": 2, "strategy": "Facing", "tool_type": "OD Turning Insert (Rough)", "tool_diameter": 12.0, "estimated_time": 0.4, "setup": 2},
+            ],
+        }
+        report = fbm_manufacturing_intelligence.generate_comprehensive_analysis(gd, "Steel 4140", 1, tolerances="±0.01mm")
+        warn_ids = {w["id"] for w in report["manufacturing_difficulty"]["dfm_warnings"]}
+        self.assertIn("grinding_stock", warn_ids)
+        self.assertIn("heat_treatment", warn_ids)
+        self.assertIn("taper_grinding", warn_ids)
+        self.assertIn("integral_pull_stud", warn_ids)
+        setups = report["advanced_insights"]["setup_summary"]
+        self.assertEqual([s["setup"] for s in setups], [1, 2])
 
 
 class Tier1SmartViewTests(TestCase):

@@ -214,7 +214,7 @@ class FBMManufacturingIntelligence:
         ft = (feature_type or '').lower()
         if any(k in ft for k in ('hole', 'bore', 'countersink', 'counterbore', 'thread', 'drill')):
             return 'Holes & Bores'
-        if any(k in ft for k in ('t-slot', 'slot', 'groove', 'keyway', 'dovetail', 'o-ring')):
+        if any(k in ft for k in ('t-slot', 'slot', 'groove', 'keyway', 'dovetail', 'o-ring', 'open flat', 'flat')):
             return 'Slots & Grooves'
         if 'pocket' in ft:
             return 'Pockets & Cavities'
@@ -260,16 +260,20 @@ class FBMManufacturingIntelligence:
         t = (tool_type_str or '').lower()
         if 't-slot' in t or 'tslot' in t:
             return getattr(ToolType, 'T_SLOT_CUTTER', None)
+        if 'threading insert' in t or 'single-point' in t:
+            return getattr(ToolType, 'OD_THREADING_INSERT', None) or getattr(ToolType, 'THREAD_MILL', None)
         if 'thread' in t or 'tap' in t:
             return getattr(ToolType, 'THREAD_MILL', None)
+        if 'taper ream' in t or 'ream' in t:
+            return getattr(ToolType, 'REAMER', None)
+        if 'od turning' in t or 'groov' in t or 'part' in t:
+            return getattr(ToolType, 'BORING_BAR', None)
         if 'chamfer' in t or 'countersink' in t:
             return getattr(ToolType, 'CHAMFER_MILL', None)
         if 'ball' in t:
             return getattr(ToolType, 'BALL_END_MILL', None)
         if 'face' in t:
             return getattr(ToolType, 'FACE_MILL', None)
-        if 'ream' in t:
-            return getattr(ToolType, 'REAMER', None)
         if 'spot' in t:
             return getattr(ToolType, 'SPOT_DRILL', None)
         if 'drill' in t:
@@ -898,6 +902,94 @@ class FBMManufacturingIntelligence:
                 spindle_axis_label = best_label
                 spindle_dir = best_dir
 
+        # Respect authoritative multi-setup routing (e.g. MillTurnProcessPlanner) on Round Bar parts
+        explicit_setups = sorted({
+            int(op.get('setup_required') or op.get('setup'))
+            for op in operations
+            if op.get('setup_required') is not None or op.get('setup') is not None
+        })
+        _mt_strategies = {
+            'facing', 'taper turning', 'taper boring', 'thread turning',
+            'sub-spindle transfer', 'live-tool milling', 'live-tool cross-drilling',
+            'peck drilling',
+        }
+        is_mill_turn_plan = any(
+            str(op.get('strategy') or '').lower() in _mt_strategies
+            or 'od turning' in str(op.get('tool_type') or '').lower()
+            or 'threading insert' in str(op.get('tool_type') or '').lower()
+            for op in operations
+        )
+        if stock_type == "Round Bar" and len(explicit_setups) >= 2 and is_mill_turn_plan:
+            feat_weight_map_mt: Dict[int, float] = {}
+            for idx, f in enumerate(features):
+                fid = int(f.get('feature_id', idx))
+                fvol = float(f.get('volume') or 0.0)
+                farea = float(f.get('area') or 0.0)
+                feat_weight_map_mt[fid] = fvol if fvol > 0 else (farea * 0.5 if farea > 0 else 10.0)
+
+            mt_groups: Dict[int, Dict] = {
+                s_num: {'feature_ids': set(), 'operation_count': 0, 'estimated_time_minutes': 0.0}
+                for s_num in explicit_setups
+            }
+            for op in operations:
+                s_num = int(op.get('setup_required') or op.get('setup') or explicit_setups[0])
+                g = mt_groups[s_num]
+                g['operation_count'] += 1
+                g['estimated_time_minutes'] += float(op.get('estimated_time') or 0.0)
+                raw_fids = op.get('feature_ids') or ([] if op.get('feature_id') is None else [op.get('feature_id')])
+                for fid in raw_fids:
+                    if fid is not None:
+                        g['feature_ids'].add(int(fid))
+
+            raw_feat_weights = [
+                sum(feat_weight_map_mt.get(fid, 10.0) for fid in mt_groups[s_num]['feature_ids'])
+                for s_num in explicit_setups
+            ]
+            if any(w > 0.0 for w in raw_feat_weights):
+                weights = raw_feat_weights
+            else:
+                time_weights = [mt_groups[s_num]['estimated_time_minutes'] for s_num in explicit_setups]
+                weights = time_weights if any(w > 0.0 for w in time_weights) else [1.0 for _ in explicit_setups]
+            total_weight_mt = sum(weights) or 1.0
+
+            setup_plan_mt: List[Dict] = []
+            running_cut_mt = 0.0
+            for idx, s_num in enumerate(explicit_setups):
+                g = mt_groups[s_num]
+                g_fids = sorted(g['feature_ids'])
+                if idx == len(explicit_setups) - 1:
+                    cut_vol = round(max(0.0, total_cut_volume_cm3 - running_cut_mt), 2)
+                else:
+                    cut_vol = round(total_cut_volume_cm3 * (weights[idx] / total_weight_mt), 2)
+                    running_cut_mt += cut_vol
+
+                if s_num == 1:
+                    s_name = 'Setup 1 — Main Spindle'
+                    s_id = 'spindle'
+                    s_dir = list(spindle_dir)
+                elif s_num == 2:
+                    s_name = 'Setup 2 — Sub-Spindle / Op 2'
+                    s_id = f'spindle_{s_num}'
+                    s_dir = [-float(c) for c in spindle_dir]
+                else:
+                    s_name = f'Setup {s_num} — Mill-Turn'
+                    s_id = f'spindle_{s_num}'
+                    s_dir = [-float(c) for c in spindle_dir]
+
+                setup_plan_mt.append({
+                    'setup_id': s_id,
+                    'setup_number': s_num,
+                    'name': s_name,
+                    'axis_label': spindle_axis_label,
+                    'direction': s_dir,
+                    'feature_ids': g_fids,
+                    'feature_count': len(g_fids),
+                    'operation_count': g['operation_count'],
+                    'estimated_time_minutes': round(g['estimated_time_minutes'], 2),
+                    'cut_volume_cm3': cut_vol,
+                })
+            return setup_plan_mt, stock_analysis
+
         spindle_coaxial_keywords = (
             'circular boss', 'turned taper', 'external thread', 'circular groove',
             'o-ring', 'through hole', 'tapered hole', 'chamfer', 'counterbore', 'countersink',
@@ -1363,6 +1455,58 @@ class FBMManufacturingIntelligence:
             _add_driver(f'geom_risk_{r_idx}', 'Geometry DFM Risk', 'medium', str(risk_txt),
                         'Review part geometry and machining setup plan.')
 
+        # Precision steep-taper tool-holder secondary process & DFM flags
+        ext_tapers = [
+            f for f in features
+            if 'turned taper' in str(f.get('feature_type') or '').lower() and float(f.get('depth') or 0.0) >= 15.0
+        ]
+        int_bores_or_tapers = [
+            f for f in features
+            if any(k in str(f.get('feature_type') or '').lower() for k in ('through hole', 'blind hole', 'tapered hole', 'counterbore'))
+            and float(f.get('diameter') or 0.0) >= 8.0
+        ]
+        if ext_tapers and int_bores_or_tapers:
+            taper_ids = [int(f['feature_id']) for f in ext_tapers + int_bores_or_tapers if f.get('feature_id') is not None]
+            _add_driver(
+                'grinding_stock',
+                'Leave Grinding Stock (+0.2–0.3 mm/side)',
+                'high',
+                'Steep-taper tool-holder geometry requires AT3 taper accuracy and <0.005mm runout that turning alone cannot hold.',
+                'Leave +0.2–0.3 mm/side grinding allowance on external steep taper, flange datum face, and internal bore/taper.',
+                taper_ids[0] if taper_ids else None,
+            )
+            _add_driver(
+                'heat_treatment',
+                'Heat Treatment Required (58–62 HRC)',
+                'high',
+                'Precision tool holders require case/through hardening (58–62 HRC) prior to finish grinding.',
+                'Schedule heat treatment after rough/semi-finish machining and before final cylindrical/taper grinding.',
+                taper_ids[0] if taper_ids else None,
+            )
+            _add_driver(
+                'taper_grinding',
+                'Cylindrical & Taper Grinding Required',
+                'high',
+                'External steep taper and coaxial internal bore/taper must be finish ground post-heat-treat to meet concentricity and taper fit.',
+                'Add OD cylindrical, flange face, and ID/OD steep-taper grinding operations to the routing.',
+                taper_ids[0] if taper_ids else None,
+            )
+            # Detect integral pull stud (small stepped external boss/neck <= 12mm on same part)
+            small_bosses = [
+                f for f in features
+                if 'circular boss' in str(f.get('feature_type') or '').lower()
+                and 0.0 < float(f.get('diameter') or 0.0) <= 12.0
+            ]
+            if len(small_bosses) >= 2:
+                _add_driver(
+                    'integral_pull_stud',
+                    'Integral Pull Stud Detected (DFM Review)',
+                    'medium',
+                    'Machining a small pull stud integrally from bar stock increases scrap risk and precludes replacing worn retention knobs.',
+                    'Consider machining the holder with an internal threaded tail for a replaceable screwed-in pull stud.',
+                    int(small_bosses[0]['feature_id']) if small_bosses[0].get('feature_id') is not None else None,
+                )
+
         avg_score = sum(scores) / len(scores) if scores else 2.0
         peak_score = max(scores) if scores else 2.0
         overall_score = round(min(max((avg_score * 0.55 + peak_score * 0.45) + part_bonus, 1.0), 10.0), 2)
@@ -1669,7 +1813,7 @@ class FBMManufacturingIntelligence:
             strat = str(op.get('strategy') or 'General')
             t_min = float(op.get('estimated_time') or 0.0)
             time_by_strategy[strat] = round(time_by_strategy.get(strat, 0.0) + t_min, 2)
-            setup_num = int(op.get('setup_required') or 1)
+            setup_num = int(op.get('setup_required') or op.get('setup') or 1)
             if setup_num not in setups_map:
                 setups_map[setup_num] = {'setup': setup_num, 'operation_count': 0, 'estimated_time_minutes': 0.0}
             setups_map[setup_num]['operation_count'] += 1

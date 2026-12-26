@@ -1,3 +1,26 @@
+# Mill-Turn FBM, AFR & Quoting Engine Refactor
+
+- [x] Extend `ToolType`/`MachiningStrategy` enums in `FBM_core.py` and add `OPEN_FLAT` in `FBM_advanced.py`
+- [x] Fix AFR geometry extraction in `FBM_advanced.py`: alias-free thread pitch + Metric/UN standard/custom classification, merge coaxial touching internal cones (radial cross-hole), distinguish `OPEN_FLAT` from enclosed `KEYWAY`
+- [x] Create `manfacquot/FBM/mill_turn_planner.py` (dominant axis detection, 1/2-setup partitioning, strict precedence DAG stages 10–110, OD/ID tool separation, frustum MRR, `validate_mill_turn_plan`) and wire into `AdvancedMachiningProcessPlanner.process()`
+- [x] Update `manfacquot/designs/fbm_manufacturing_intelligence.py` (tool mapping, grinding stock / heat treat / taper grinding / integral pull-stud / custom thread flags) and `manfacquot/pages/SmartViewPage/featureUtils.ts` (`OPEN_FLAT` mapping)
+- [x] Verify all 8 automated acceptance criteria on `Bit tool.STEP` and non-regression on `cube_10mm.step` in OpenCASCADE Docker
+- [x] Add regression tests in `designs/test_smart_view.py`, run `py_compile`, Django tests, and `vite build`, and record review results
+
+## Review (Mill-Turn FBM, AFR & Quoting Engine Refactor)
+- **OpenCASCADE (`quotanic-occ-test:latest`, `Bit tool.STEP`):**
+  - **Before:** 1 setup, 29 ops, `72.0 min`, OD boring bars + `Ø0.0mm` tools, inverted precedence, duplicate `Ø8.0mm` pilots, split `Ø16mm` drills (`26mm` + `50mm`), split cross-hole (`Ø1.7mm` + `Ø2.0mm`), aliased `M18.0x1.18` pitch, `32.0 min` micro end mills on flats, no ID boring, no facing, no secondary-process flags.
+  - **After:** **2 setups, 18 ops, `14.49 min` total** (Setup 1: 8 ops / `6.49 min`; Setup 2: 10 ops / `8.00 min`) — **8/8 acceptance criteria PASS**.
+  - Exact thread pitch `0.3175 mm` (`Ø18.0×0.3175mm (80 TPI - Custom)`) routed to `Single-Point External Threading Insert` (`Ø12.0mm`), single C-axis cross-drill/taper-ream op at `Y=31.954mm` (`Ø2.00mm × 2.54mm`), continuous `7.73°` external steep taper (`35.0mm`) + internal `6.0°` taper boring, rigid `Ø8.0mm`/`Ø10.0mm` end mills for open flats (`1.78 min` total).
+  - `cube_10mm.step` (prismatic non-regression): `6 features, 0 ops, 0 setups`.
+- **Tests & Build:**
+  - `designs.test_smart_view`: **10/10 OK** (`0.840s`, `System check identified no issues`) after fixing `FBM_core.py` non-OCC import fallback.
+  - Earlier combined suite (`designs.test_smart_view` + `accounts`/`designs`/`quotes`/`orders` audit suites): **28/29 passed** prior to the `FBM_core.py` fallback fix (the sole error was that missing fallback).
+  - `py_compile`: passed on all modified Python files.
+  - Frontend build (`VITE_API_BASE_URL="" npm run build`): **exit 0** (`dist/` built in `13.70s`).
+
+---
+
 # Tier 1 Smart View Quick Wins
 
 ## Phase 1: Backend (Edges, Machinist DFM Traps, Setups/Stock & What-If Simulator)

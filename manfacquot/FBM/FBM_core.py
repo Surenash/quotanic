@@ -48,12 +48,14 @@ except (ImportError, AttributeError):
         topods_Wire = TopoDS.TopoDS.Wire
         PYTHONOCC_AVAILABLE = True
     except (ImportError, AttributeError):
-        # Last resort fallback
-        from OCC.Core.TopoDS import topods
-        topods_Face = topods.Face
-        topods_Edge = topods.Edge
-        topods_Wire = topods.Wire
-        PYTHONOCC_AVAILABLE = True
+        try:
+            from OCC.Core.TopoDS import topods
+            topods_Face = topods.Face
+            topods_Edge = topods.Edge
+            topods_Wire = topods.Wire
+            PYTHONOCC_AVAILABLE = True
+        except Exception:
+            PYTHONOCC_AVAILABLE = False
     except Exception as e:
         print(f"OpenCASCADE TopoDS Import Error: {e}")
         PYTHONOCC_AVAILABLE = False
@@ -98,6 +100,11 @@ class ToolType(Enum):
     PARTING_TOOL = 'Parting Tool'
     THREADING_TOOL = 'Threading Tool'
     GROOVING_TOOL = 'Grooving Tool'
+    OD_ROUGHING_TOOL = 'OD Turning Insert (Rough)'
+    OD_FINISHING_TOOL = 'OD Turning Insert (Finish)'
+    OD_THREADING_INSERT = 'Single-Point External Threading Insert'
+    SPOT_DRILL = 'Spot Drill'
+    TAPER_REAMER = 'Taper Reamer'
 
 class MachiningStrategy(Enum):
     """Machining strategies/operations"""
@@ -120,6 +127,12 @@ class MachiningStrategy(Enum):
     THREAD_TURNING = 'Thread Turning'
     GROOVING = 'Grooving'
     TURNING = 'Turning'
+    PECK_DRILLING = 'Peck Drilling'
+    TAPER_BORING = 'Taper Boring'
+    TAPER_TURNING = 'Taper Turning'
+    LIVE_MILLING = 'Live-Tool Milling'
+    CROSS_DRILLING = 'Live-Tool Cross-Drilling'
+    SUB_SPINDLE_TRANSFER = 'Sub-Spindle Transfer'
 
 # ==============================================================================
 # DATA STRUCTURES

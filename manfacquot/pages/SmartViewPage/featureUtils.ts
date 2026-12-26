@@ -27,7 +27,7 @@ export const FEATURE_CATEGORIES: FeatureCategoryMeta[] = [
     label: 'Slots & Grooves',
     shortLabel: 'Slots',
     color: '#f97316',
-    description: 'Slots, T-slots, keyways, dovetails, and O-ring grooves',
+    description: 'Slots, open flats, T-slots, keyways, dovetails, and O-ring grooves',
   },
   {
     id: 'bosses',
@@ -75,6 +75,8 @@ export const classifyFeatureCategory = (featureType?: string | null): FeatureCat
     ft.includes('slot') ||
     ft.includes('groove') ||
     ft.includes('keyway') ||
+    ft.includes('open flat') ||
+    ft.includes('flat') ||
     ft.includes('dovetail') ||
     ft.includes('o-ring')
   ) {

@@ -88,6 +88,7 @@ class AdvancedFeatureType(Enum):
     T_SLOT = "T-Slot"
     DOVETAIL_SLOT = "Dovetail Slot"
     KEYWAY = "Keyway"
+    OPEN_FLAT = "Open Flat"
     GROOVE_SPIRAL = "Spiral Groove"
     
     # Complex Surfaces
@@ -270,12 +271,12 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
             'sweep_rad': abs(sweep),
         }
 
-    def _sample_bspline_face_curves(self, face: Any, topo, n_samples: int = 24) -> List[List[Tuple[float, float, float]]]:
-        """Extract sampled 3D curves from B-spline boundary edges and U/V iso-curves."""
+    def _sample_bspline_face_curves(self, face: Any, topo, n_samples: int = 48) -> List[List[Tuple[float, float, float]]]:
+        """Extract sampled 3D curves from B-spline boundary edges and U/V iso-curves (anti-aliased)."""
         from OCC.Core.GeomAbs import GeomAbs_BSplineCurve
         curves: List[List[Tuple[float, float, float]]] = []
 
-        # 1. Boundary BSpline edges
+        # 1. Boundary BSpline edges (start at 48 pts; resample at 240 if high curvature/winding detected)
         for edge in topo.face_edges(face):
             try:
                 c = BRepAdaptor_Curve(edge)
@@ -287,6 +288,23 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                             t = t0 + (t1 - t0) * (i / max(n_samples - 1, 1))
                             p = c.Value(t)
                             pts.append((float(p.X()), float(p.Y()), float(p.Z())))
+                        # Check for high direction change / possible multi-turn aliasing
+                        turns_est = 0.0
+                        for i in range(1, len(pts) - 1):
+                            v1x, v1y, v1z = pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1], pts[i][2] - pts[i - 1][2]
+                            v2x, v2y, v2z = pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1], pts[i + 1][2] - pts[i][2]
+                            l1 = math.sqrt(v1x * v1x + v1y * v1y + v1z * v1z)
+                            l2 = math.sqrt(v2x * v2x + v2y * v2y + v2z * v2z)
+                            if l1 > 1e-9 and l2 > 1e-9:
+                                cos_a = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y + v1z * v2z) / (l1 * l2)))
+                                turns_est += math.acos(cos_a)
+                        if turns_est > math.pi * 1.5:
+                            hi_n = 240
+                            pts = []
+                            for i in range(hi_n):
+                                t = t0 + (t1 - t0) * (i / max(hi_n - 1, 1))
+                                p = c.Value(t)
+                                pts.append((float(p.X()), float(p.Y()), float(p.Z())))
                         curves.append(pts)
             except Exception:
                 continue
@@ -483,12 +501,49 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
 
                 sorted_fids = sorted(region_fids)
                 region_faces = [topo.face_by_index(i) for i in sorted_fids]
+                # Measure exact crest-to-crest axial pitch from absorbed cylindrical crest rings (immune to spline aliasing)
+                crest_mids: List[float] = []
+                for fid in sorted_fids:
+                    f = topo.face_by_index(fid)
+                    try:
+                        fad = BRepAdaptor_Surface(f)
+                        if fad.GetType() == GeomAbs_Cylinder:
+                            cr0, cr1 = face_radial_interval(f, axis_loc, axis_dir)
+                            if cr1 >= env_r_max - 0.15:
+                                ct0, ct1 = face_axial_interval(f, axis_loc, axis_dir)
+                                crest_mids.append(0.5 * (ct0 + ct1))
+                    except Exception:
+                        continue
+                if len(crest_mids) >= 3:
+                    crest_mids.sort()
+                    dedup_mids = [crest_mids[0]]
+                    for m in crest_mids[1:]:
+                        if m - dedup_mids[-1] > 0.05:
+                            dedup_mids.append(m)
+                    if len(dedup_mids) >= 3:
+                        # Exclude partial lead-in/lead-out run-out rings
+                        if len(dedup_mids) >= 12:
+                            ring_pts = dedup_mids[3:-3]
+                        elif len(dedup_mids) >= 6:
+                            ring_pts = dedup_mids[1:-1]
+                        else:
+                            ring_pts = dedup_mids
+                        diffs = [ring_pts[i + 1] - ring_pts[i] for i in range(len(ring_pts) - 1)]
+                        mean_d = sum(diffs) / len(diffs)
+                        std_d = math.sqrt(sum((d - mean_d) ** 2 for d in diffs) / len(diffs))
+                        if (std_d / max(mean_d, 1e-9)) < 0.05:
+                            if 0.10 <= mean_d < 0.25:
+                                # Split 180° half-cylinder crest rings advance by P/2 per half-turn
+                                pitch = mean_d * 2.0
+                            elif 0.25 <= mean_d <= 12.0:
+                                pitch = mean_d
+
                 is_internal = self._vote_thread_internal(sorted_fids, topo, axis_loc, axis_dir)
                 feat_type = AdvancedFeatureType.HOLE_THREADED if is_internal else AdvancedFeatureType.THREAD_EXTERNAL
                 major_dia = round(2.0 * env_r_max, 3)
                 depth = round(max(0.0, env_t_max - env_t_min), 2)
-                pitch_r = round(pitch, 2)
-                thread_spec = self._classify_thread(major_dia, pitch_r)
+                pitch_r = round(pitch, 4)
+                thread_spec, is_std_thread = self._classify_thread_detail(major_dia, pitch_r)
                 t_mid = 0.5 * (env_t_min + env_t_max)
                 center = (
                     round(axis_loc[0] + t_mid * axis_dir[0], 3),
@@ -497,10 +552,15 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                 )
                 metrics = compute_faces_metrics(region_faces)
                 notes = (
-                    [f"Internal helical thread {thread_spec} (pitch {pitch_r}mm)", "Requires thread milling or tapping"]
+                    [f"Internal helical thread {thread_spec} (pitch {pitch_r:.4f}mm)", "Requires single-point internal threading or thread milling"]
                     if is_internal
-                    else [f"External helical thread {thread_spec} (pitch {pitch_r}mm)", "Requires single-point thread turning or thread rolling"]
+                    else [f"External helical thread {thread_spec} (pitch {pitch_r:.4f}mm)", "Requires single-point external threading insert"]
                 )
+                risks: List[str] = []
+                if not is_std_thread:
+                    msg = f"Custom/Non-Standard Thread Pitch ({pitch_r:.4f}mm on Ø{major_dia:.1f}mm) — verify thread callout"
+                    notes.append(msg)
+                    risks.append(msg)
                 feat = AdvancedMachiningFeature(
                     feature_id=self.feature_counter,
                     feature_type=feat_type,
@@ -510,6 +570,9 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                         'detection_method': 'helical_bspline',
                         'minor_diameter': round(2.0 * env_r_min, 3),
                         'face_indices': sorted_fids,
+                        'axial_interval': (round(env_t_min, 3), round(env_t_max, 3)),
+                        'is_external': not is_internal,
+                        'is_standard_thread': is_std_thread,
                     },
                     diameter=major_dia,
                     depth=depth,
@@ -521,6 +584,7 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                     confidence_score=0.92,
                     complexity_rating=6,
                     manufacturing_notes=notes,
+                    risk_factors=risks,
                     surface_finish_required="Standard",
                     faces=region_faces,
                 )
@@ -744,6 +808,52 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                 continue
 
         groups = group_coaxial_faces(cone_records, topo, cone_angle_tol_deg=1.5, cone_radius_tol=0.15)
+        # Merge coaxial, axially-touching internal cone groups with close semi-angles (<= 5.0 deg)
+        # so multi-segment radial tapered cross-holes (e.g. 10° + 8°) become one HOLE_TAPERED feature.
+        n_cg = len(groups)
+        if n_cg > 1:
+            cg_parent = list(range(n_cg))
+
+            def _cg_find(x: int) -> int:
+                while cg_parent[x] != x:
+                    cg_parent[x] = cg_parent[cg_parent[x]]
+                    x = cg_parent[x]
+                return x
+
+            def _cg_union(a: int, b: int) -> None:
+                ra, rb = _cg_find(a), _cg_find(b)
+                if ra != rb:
+                    cg_parent[rb] = ra
+
+            for i in range(n_cg):
+                gi = groups[i]
+                if not gi[0]['is_internal']:
+                    continue
+                li, di = gi[0]['loc'], gi[0]['dir']
+                ang_i = abs(math.degrees(gi[0]['semi_angle']))
+                ti_vals = [face_axial_interval(r['face'], li, di) for r in gi]
+                it0, it1 = min(v[0] for v in ti_vals), max(v[1] for v in ti_vals)
+                for j in range(i + 1, n_cg):
+                    gj = groups[j]
+                    if not gj[0]['is_internal']:
+                        continue
+                    lj, dj = gj[0]['loc'], gj[0]['dir']
+                    if not are_axes_coaxial(li, di, lj, dj):
+                        continue
+                    ang_j = abs(math.degrees(gj[0]['semi_angle']))
+                    if abs(ang_i - ang_j) > 5.0:
+                        continue
+                    tj_vals = [face_axial_interval(r['face'], li, di) for r in gj]
+                    jt0, jt1 = min(v[0] for v in tj_vals), max(v[1] for v in tj_vals)
+                    gap = max(it0, jt0) - min(it1, jt1)
+                    if gap <= 0.35:
+                        _cg_union(i, j)
+
+            merged_buckets: Dict[int, List[Dict[str, Any]]] = {}
+            for i in range(n_cg):
+                merged_buckets.setdefault(_cg_find(i), []).extend(groups[i])
+            groups = list(merged_buckets.values())
+
         features: List[AdvancedMachiningFeature] = []
 
         for grp in groups:
@@ -752,7 +862,8 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
             ref_loc = grp[0]['loc']
             ref_dir = grp[0]['dir']
             is_internal = grp[0]['is_internal']
-            semi_deg = abs(math.degrees(grp[0]['semi_angle']))
+            semi_vals = [abs(math.degrees(r['semi_angle'])) for r in grp]
+            semi_deg = max(semi_vals)
             full_angle = round(semi_deg * 2.0, 1)
 
             t_vals = [face_axial_interval(f, ref_loc, ref_dir) for f in faces]
@@ -791,6 +902,16 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                     if adj_internal_cyl:
                         break
 
+            base_geom = {
+                'center': center,
+                'axis': ref_dir,
+                'min_diameter': min_dia,
+                'face_indices': fids,
+                'axial_interval': (round(t_min, 3), round(t_max, 3)),
+                'is_external': not is_internal,
+                'semi_angle_deg': round(semi_deg, 2),
+            }
+
             if is_internal:
                 if 70.0 <= full_angle <= 135.0 and (axial_len <= 8.0 or adj_internal_cyl):
                     feat_type = AdvancedFeatureType.HOLE_COUNTERSINK
@@ -798,12 +919,12 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                     complexity = 3
                 else:
                     feat_type = AdvancedFeatureType.HOLE_TAPERED
-                    notes = [f"Internal tapered bore Ø{min_dia:.1f}–Ø{max_dia:.1f}mm ({full_angle:.1f}° included)"]
+                    notes = [f"Internal tapered bore Ø{min_dia:.2f}–Ø{max_dia:.2f}mm ({semi_deg:.2f}° half-angle / {full_angle:.1f}° included)"]
                     complexity = 5
                 feat = AdvancedMachiningFeature(
                     feature_id=self.feature_counter,
                     feature_type=feat_type,
-                    geometry={'center': center, 'axis': ref_dir, 'min_diameter': min_dia, 'face_indices': fids},
+                    geometry=base_geom,
                     diameter=max_dia,
                     depth=axial_len,
                     area=round(metrics['area'], 2),
@@ -824,7 +945,7 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                     feat = AdvancedMachiningFeature(
                         feature_id=self.feature_counter,
                         feature_type=feat_type,
-                        geometry={'center': center, 'axis': ref_dir, 'min_diameter': min_dia, 'face_indices': fids},
+                        geometry=base_geom,
                         diameter=max_dia,
                         depth=axial_len,
                         width=chamf_width,
@@ -839,12 +960,12 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                     )
                 else:
                     feat_type = AdvancedFeatureType.TURNED_TAPER
-                    notes = [f"External turned taper Ø{min_dia:.1f}–Ø{max_dia:.1f}mm × {axial_len:.1f}mm ({full_angle:.1f}° included)"]
+                    notes = [f"External turned taper Ø{min_dia:.1f}–Ø{max_dia:.1f}mm × {axial_len:.1f}mm ({semi_deg:.2f}° half-angle / {full_angle:.1f}° included)"]
                     complexity = 4
                     feat = AdvancedMachiningFeature(
                         feature_id=self.feature_counter,
                         feature_type=feat_type,
-                        geometry={'center': center, 'axis': ref_dir, 'min_diameter': min_dia, 'face_indices': fids},
+                        geometry=base_geom,
                         diameter=max_dia,
                         depth=axial_len,
                         area=round(metrics['area'], 2),
@@ -1218,7 +1339,7 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                 feat = AdvancedMachiningFeature(
                     feature_id=self.feature_counter,
                     feature_type=AdvancedFeatureType.HOLE_COUNTERBORE,
-                    geometry={'center': center, 'axis': ref_dir, 'face_indices': all_fids},
+                    geometry={'center': center, 'axis': ref_dir, 'face_indices': all_fids, 'axial_interval': (round(t_min, 3), round(t_max, 3)), 'is_external': False},
                     diameter=round(2.0 * smaller_g['radius'], 3),
                     depth=round(max(0.0, t_max - t_min), 2),
                     shoulder_diameter=round(2.0 * larger_g['radius'], 3),
@@ -1257,7 +1378,7 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
             feat = AdvancedMachiningFeature(
                 feature_id=self.feature_counter,
                 feature_type=hole_type,
-                geometry={'center': center, 'axis': ref_dir, 'face_indices': all_fids},
+                geometry={'center': center, 'axis': ref_dir, 'face_indices': all_fids, 'axial_interval': (round(t_min, 3), round(t_max, 3)), 'is_external': False},
                 diameter=round(2.0 * gi['radius'], 3),
                 depth=depth,
                 area=round(metrics['area'], 2),
@@ -1391,7 +1512,7 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                 feat = AdvancedMachiningFeature(
                     feature_id=self.feature_counter,
                     feature_type=AdvancedFeatureType.GROOVE_CIRCULAR,
-                    geometry={'center': center, 'axis': ref_dir, 'face_indices': fids},
+                    geometry={'center': center, 'axis': ref_dir, 'face_indices': fids, 'axial_interval': (round(t_min, 3), round(t_max, 3)), 'is_external': True},
                     diameter=diameter,
                     width=length,
                     depth=groove_depth,
@@ -1407,7 +1528,7 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                 feat = AdvancedMachiningFeature(
                     feature_id=self.feature_counter,
                     feature_type=AdvancedFeatureType.BOSS_CIRCULAR,
-                    geometry={'center': center, 'axis': ref_dir, 'face_indices': fids},
+                    geometry={'center': center, 'axis': ref_dir, 'face_indices': fids, 'axial_interval': (round(t_min, 3), round(t_max, 3)), 'is_external': True},
                     diameter=diameter,
                     depth=length,
                     area=round(metrics['area'], 2),
@@ -1595,6 +1716,7 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                 if has_opposite_concave_walls:
                     break
 
+            is_open_flat = False
             if is_bevel_chamfer:
                 feat_type = AdvancedFeatureType.CHAMFER
                 notes = [f"Planar bevel chamfer {width:.2f}mm × {length:.1f}mm"]
@@ -1610,9 +1732,15 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                 complexity = 4
             elif concave_edges >= 2 and not on_extreme and 2.0 <= area < 5000 and (adj_ext_cyl_perp_to_axis or (has_opposite_concave_walls and not adj_ext_cyl)):
                 if adj_ext_cyl_perp_to_axis:
-                    feat_type = AdvancedFeatureType.KEYWAY
-                    notes = [f"Drive slot / keyway {width:.1f} × {length:.1f}mm (depth {real_depth:.1f}mm)"]
-                    complexity = 5
+                    if concave_ratio < 0.65:
+                        feat_type = AdvancedFeatureType.OPEN_FLAT
+                        is_open_flat = True
+                        notes = [f"Open wrench flat {width:.1f} × {length:.1f}mm (live-tooling C/Y-axis)"]
+                        complexity = 3
+                    else:
+                        feat_type = AdvancedFeatureType.KEYWAY
+                        notes = [f"Drive slot / keyway {width:.1f} × {length:.1f}mm (depth {real_depth:.1f}mm)"]
+                        complexity = 5
                 else:
                     feat_type = AdvancedFeatureType.SLOT
                     notes = [f"Open slot {width:.1f} × {length:.1f}mm (depth {real_depth:.1f}mm)"]
@@ -1622,10 +1750,13 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
                 notes = [f"Planar face / shoulder ({area:.1f} mm²)"]
                 complexity = 2
 
+            feat_geom = {'plane': base['plane'], 'normal': n_dir, 'center': center, 'face_indices': fids}
+            if is_open_flat:
+                feat_geom['is_open_flat'] = True
             feat = AdvancedMachiningFeature(
                 feature_id=self.feature_counter,
                 feature_type=feat_type,
-                geometry={'plane': base['plane'], 'normal': n_dir, 'center': center, 'face_indices': fids},
+                geometry=feat_geom,
                 width=width,
                 length=length,
                 depth=real_depth,
@@ -1725,31 +1856,74 @@ class AdvancedFeatureRecognitionEngine(FeatureRecognitionEngine):
     def _estimate_thread_pitch(self, edge) -> float:
         return 0.0
 
-    def _classify_thread(self, diameter: float, pitch: float) -> str:
-        """Classify ISO metric thread spec (M2 through M64) based on major diameter and pitch."""
-        thread_specs = [
-            (2.0, 0.4), (2.5, 0.45), (3.0, 0.5), (4.0, 0.7), (5.0, 0.8),
-            (6.0, 1.0), (8.0, 1.25), (8.0, 1.0), (10.0, 1.5), (10.0, 1.25), (10.0, 1.0),
-            (12.0, 1.75), (12.0, 1.5), (12.0, 1.25), (14.0, 2.0), (14.0, 1.5),
-            (16.0, 2.0), (16.0, 1.5), (18.0, 2.5), (18.0, 1.5),
-            (20.0, 2.5), (20.0, 1.5), (22.0, 2.5), (24.0, 3.0), (24.0, 2.0),
-            (27.0, 3.0), (30.0, 3.5), (30.0, 2.0), (33.0, 3.5),
-            (36.0, 4.0), (39.0, 4.0), (42.0, 4.5), (45.0, 4.5),
+    def _classify_thread_detail(self, diameter: float, pitch: float) -> Tuple[str, bool]:
+        """
+        Classify thread against standard ISO Metric (M2–M64) and UN/Imperial TPI tables.
+        Returns (spec_str, is_standard). Non-standard or >0.02mm pitch deviations are flagged custom.
+        """
+        metric_specs = [
+            (2.0, 0.4), (2.5, 0.45), (3.0, 0.5), (3.0, 0.35),
+            (4.0, 0.7), (4.0, 0.5), (5.0, 0.8), (5.0, 0.5),
+            (6.0, 1.0), (6.0, 0.75), (8.0, 1.25), (8.0, 1.0), (8.0, 0.75),
+            (10.0, 1.5), (10.0, 1.25), (10.0, 1.0),
+            (12.0, 1.75), (12.0, 1.5), (12.0, 1.25), (12.0, 1.0),
+            (14.0, 2.0), (14.0, 1.5), (14.0, 1.25),
+            (16.0, 2.0), (16.0, 1.5), (16.0, 1.0),
+            (18.0, 2.5), (18.0, 1.5), (18.0, 1.0),
+            (20.0, 2.5), (20.0, 1.5), (20.0, 1.0),
+            (22.0, 2.5), (22.0, 1.5),
+            (24.0, 3.0), (24.0, 2.0), (24.0, 1.5),
+            (27.0, 3.0), (27.0, 2.0),
+            (30.0, 3.5), (30.0, 2.0), (30.0, 1.5),
+            (33.0, 3.5), (36.0, 4.0), (36.0, 3.0),
+            (39.0, 4.0), (42.0, 4.5), (45.0, 4.5),
             (48.0, 5.0), (52.0, 5.0), (56.0, 5.5), (60.0, 5.5), (64.0, 6.0),
         ]
-        best_match = None
+        # Exact metric match: ±0.5mm diameter AND ±0.02mm pitch
+        best_metric = None
         best_err = float('inf')
-        for d, p in thread_specs:
+        for d, p in metric_specs:
             d_err = abs(diameter - d)
             p_err = abs(pitch - p)
-            if d_err <= max(0.8, d * 0.04) and p_err <= max(0.25, p * 0.18):
-                err = d_err + p_err * 2.0
+            if d_err <= 0.5 and p_err <= 0.02:
+                err = d_err + p_err * 20.0
                 if err < best_err:
                     best_err = err
-                    best_match = f"M{int(d) if d.is_integer() else d}x{p}"
-        if best_match:
-            return best_match
-        return f"M{diameter:.1f}x{pitch:.2f}"
+                    best_metric = f"M{int(d) if d.is_integer() else d}x{p}"
+        if best_metric:
+            return (best_metric, True)
+
+        # Standard UN / Imperial TPI check (common fine/extra-fine/constant-pitch series)
+        tpi_table = [80, 72, 64, 56, 48, 44, 40, 36, 32, 28, 24, 20, 18, 16, 14, 13, 12, 11, 10, 9, 8]
+        matched_tpi = None
+        min_tpi_err = float('inf')
+        for tpi in tpi_table:
+            std_p = 25.4 / float(tpi)
+            p_err = abs(pitch - std_p)
+            if p_err <= 0.02 and p_err < min_tpi_err:
+                min_tpi_err = p_err
+                matched_tpi = tpi
+
+        # Standard UN diameter/TPI combos (major dia in mm -> allowed TPIs)
+        un_dia_tpi = [
+            (6.35, (20, 28, 32)), (7.94, (18, 24, 32)), (9.525, (16, 24, 32)),
+            (11.11, (14, 20, 28)), (12.70, (13, 20, 28)), (14.29, (12, 18, 24)),
+            (15.875, (11, 18, 24)), (19.05, (10, 16, 20)), (22.225, (9, 14, 20)),
+            (25.40, (8, 12, 16, 20)),
+        ]
+        if matched_tpi is not None:
+            for d_mm, allowed_tpis in un_dia_tpi:
+                if abs(diameter - d_mm) <= 0.5 and matched_tpi in allowed_tpis:
+                    return (f"UN Ø{diameter:.1f}mm-{matched_tpi}TPI", True)
+            # Pitch matches an imperial TPI (e.g. 80/40/20 TPI) but diameter is non-standard metric/custom
+            return (f"Ø{diameter:.1f}×{pitch:.4f}mm ({matched_tpi} TPI - Custom)", False)
+
+        return (f"Ø{diameter:.1f}×{pitch:.4f}mm (Custom)", False)
+
+    def _classify_thread(self, diameter: float, pitch: float) -> str:
+        """Classify thread spec string (backwards-compatible wrapper)."""
+        spec, _ = self._classify_thread_detail(diameter, pitch)
+        return spec
 
     def _are_coaxial(self, cyl1, cyl2) -> bool:
         """Check if two cylinders are coaxial (parallel AND collinear within 0.25mm)."""
@@ -2499,6 +2673,7 @@ class AdvancedToolpathGenerator(ToolpathGenerator):
                     FeatureType.SLOT,
                     AdvancedFeatureType.T_SLOT,
                     AdvancedFeatureType.KEYWAY,
+                    AdvancedFeatureType.OPEN_FLAT,
                     AdvancedFeatureType.BOSS_RECTANGULAR,
                 ]:
                     self.operations.extend(self.generate_pocket_operations(feature))
@@ -2521,7 +2696,7 @@ class AdvancedMachiningProcessPlanner:
         self.patterns = []
 
     def process(self) -> Dict:
-        """Run advanced FBM process with operation grouping"""
+        """Run advanced FBM process with Mill-Turn routing for rotational parts."""
         print("="*80)
         print("ADVANCED FBM SYSTEM")
         print("="*80)
@@ -2531,100 +2706,66 @@ class AdvancedMachiningProcessPlanner:
         self.patterns = self.recognizer.detected_patterns
         print(f"Found {len(self.features)} features, {len(self.patterns)} patterns")
 
-        print("\nGenerating toolpaths...")
-        generator = AdvancedToolpathGenerator(self.features)
-        raw_operations = generator.generate_all_advanced_operations()
-        print(f"Generated {len(raw_operations)} raw operations")
+        # Delegate rotational / mill-turn parts to the precedence-enforced multi-setup planner
+        from mill_turn_planner import MillTurnProcessPlanner
+        if MillTurnProcessPlanner.is_mill_turn_part(self.features):
+            print("\nDetected rotational/mill-turn part — running MillTurnProcessPlanner...")
+            mt_planner = MillTurnProcessPlanner(self.features, self.recognizer.shape)
+            self.operations = mt_planner.build_plan()
+            raw_count = len(self.operations)
+            print(f"Generated {len(self.operations)} validated operations across {mt_planner.num_setups} setup(s)")
+        else:
+            print("\nGenerating prismatic toolpaths...")
+            generator = AdvancedToolpathGenerator(self.features)
+            raw_operations = generator.generate_all_advanced_operations()
+            raw_count = len(raw_operations)
+            print(f"Generated {len(raw_operations)} raw operations")
 
-        # AGGREGATION LOGIC: Group identical operations
-        grouped_ops = {}
-        for op in raw_operations:
-            key = (
-                op.strategy,
-                op.tool_type,
-                round(op.tool_diameter, 2),
-                round(op.depth_of_cut, 2)
-            )
-            fid = getattr(op.feature, 'feature_id', None) if op.feature is not None else None
-            if key not in grouped_ops:
-                grouped_ops[key] = {
-                    'op': op,
-                    'count': 1,
-                    'total_time': op.estimated_time,
-                    'feature_ids': [fid] if fid is not None else []
-                }
-            else:
-                grouped_ops[key]['count'] += 1
-                grouped_ops[key]['total_time'] += op.estimated_time
-                if fid is not None:
-                    grouped_ops[key]['feature_ids'].append(fid)
-
-        # Create final operation list from grouped data
-        self.operations = []
-        has_turning = any(op.strategy in [MachiningStrategy.ROUGHING, MachiningStrategy.FINISHING] and op.tool_type == ToolType.BORING_BAR for op in raw_operations)
-        max_diameter = 0.0
-
-        for i, (key, data) in enumerate(grouped_ops.items()):
-            op = data['op']
-            count = data['count']
-
-            if has_turning and op.tool_type == ToolType.BORING_BAR and op.tool_diameter > max_diameter:
-                max_diameter = op.tool_diameter
-
-            new_name = op.operation_name
-            if count > 1:
-                if "Drill" in new_name:
-                    new_name = f"Drill {count}x {round(op.tool_diameter, 2)}mm Holes"
+            # AGGREGATION LOGIC: Group identical prismatic operations
+            grouped_ops = {}
+            for op in raw_operations:
+                assert op.tool_diameter > 0.0, f"Invalid tool_diameter={op.tool_diameter} on op '{op.operation_name}'"
+                key = (
+                    op.strategy,
+                    op.tool_type,
+                    round(op.tool_diameter, 2),
+                    round(op.depth_of_cut, 2)
+                )
+                fid = getattr(op.feature, 'feature_id', None) if op.feature is not None else None
+                if key not in grouped_ops:
+                    grouped_ops[key] = {
+                        'op': op,
+                        'count': 1,
+                        'total_time': op.estimated_time,
+                        'feature_ids': [fid] if fid is not None else []
+                    }
                 else:
-                    new_name = f"{op.operation_name} ({count} features)"
+                    grouped_ops[key]['count'] += 1
+                    grouped_ops[key]['total_time'] += op.estimated_time
+                    if fid is not None:
+                        grouped_ops[key]['feature_ids'].append(fid)
 
-            if has_turning and "Rectangular Pocket" in new_name:
-                new_name = new_name.replace("Rectangular Pocket", "Slotted Drive (Live Tooling)")
+            self.operations = []
+            for key, data in grouped_ops.items():
+                op = data['op']
+                count = data['count']
+                new_name = op.operation_name
+                if count > 1:
+                    if "Drill" in new_name:
+                        new_name = f"Drill {count}x {round(op.tool_diameter, 2)}mm Holes"
+                    else:
+                        new_name = f"{op.operation_name} ({count} features)"
+                op.operation_id = len(self.operations) + 1
+                op.operation_name = new_name
+                op.estimated_time = round(data['total_time'], 2)
+                op.notes = f"Grouped {count} identical features. " + op.notes if count > 1 else op.notes
+                op.feature_ids = sorted({fid for fid in data['feature_ids'] if fid is not None})
+                self.operations.append(op)
 
-            op.operation_id = len(self.operations) + 1
-            op.operation_name = new_name
-            op.estimated_time = round(data['total_time'], 2)
-            op.notes = f"Grouped {count} identical features. " + op.notes if count > 1 else op.notes
-            op.feature_ids = sorted({fid for fid in data['feature_ids'] if fid is not None})
-
-            self.operations.append(op)
-
-        # Add Parting/Cut-off if it's a turned part (use feature_id=None to avoid colliding with real features)
-        if has_turning:
-            parting_op = MachiningOperation(
-                operation_id=len(self.operations) + 1,
-                operation_name=f"Parting / Cut-off (from Ø{round(max_diameter, 2)}mm bar)",
-                feature=AdvancedMachiningFeature(
-                    feature_id=None,
-                    feature_type=AdvancedFeatureType.FACE_PLANAR,
-                    geometry={},
-                ),
-                strategy=MachiningStrategy.PARTING,
-                tool_type=ToolType.PARTING_TOOL,
-                tool_diameter=2.0,
-                cutting_speed=80,
-                feed_rate=0.05,
-                depth_of_cut=max_diameter / 2,
-                stepover=0,
-                number_of_passes=1,
-                estimated_time=0.5,
-                setup_required=1,
-                priority=99,
-                spindle_speed=800,
-                coolant="Flood",
-                notes="Final cut to separate from bar stock",
-                feature_ids=[],
-            )
-            self.operations.append(parting_op)
-            
         print(f"Aggregated into {len(self.operations)} process steps")
-        
         total_time = sum(op.estimated_time for op in self.operations)
         setups = set(op.setup_required for op in self.operations)
-        
-        # Calculate overall geometric metrics
         metrics = self.recognizer.get_overall_metrics()
-        
         return {
             'features': self.features,
             'operations': self.operations,
@@ -2632,7 +2773,7 @@ class AdvancedMachiningProcessPlanner:
             'summary': {
                 'total_features': len(self.features),
                 'total_operations': len(self.operations),
-                'raw_operation_count': len(raw_operations),
+                'raw_operation_count': raw_count,
                 'total_patterns': len(self.patterns),
                 'estimated_total_time_minutes': round(total_time, 2),
                 'estimated_total_time_hours': round(total_time / 60, 2),
