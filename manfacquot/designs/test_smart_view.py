@@ -763,6 +763,64 @@ class SmartViewFBMRegressionTests(TestCase):
         # Verify material scaling: Al < Ti
         self.assertLess(sum(o.estimated_time for o in ops_al), sum(o.estimated_time for o in ops_ti))
 
+    def test_compute_setups_respects_prismatic_planner_routing(self):
+        gd = {
+            "volume_cm3": 45.0,
+            "bbox_mm": [80.0, 60.0, 25.0],
+            "surface_area_cm2": 180.0,
+            "fbm_features": [
+                {"feature_id": 0, "feature_type": "Rectangular Pocket", "orientation": {"x": 0, "y": 0, "z": 1}, "volume": 12.0},
+                {"feature_id": 1, "feature_type": "Through Hole", "orientation": {"x": 0, "y": 0, "z": -1}, "volume": 2.0},
+                {"feature_id": 2, "feature_type": "Slot", "orientation": {"x": 1, "y": 0, "z": 0}, "volume": 6.0},
+            ],
+            "fbm_operations": [
+                {"operation_id": 1, "operation_name": "Face Mill Datum (+Z)", "feature_ids": [], "estimated_time": 0.5, "setup_required": 1},
+                {"operation_id": 2, "operation_name": "Rough Pocket", "feature_ids": [0], "estimated_time": 2.0, "setup_required": 1},
+                {"operation_id": 3, "operation_name": "Drill Through Hole Ø6.0mm", "feature_ids": [1], "estimated_time": 0.4, "setup_required": 1},
+                {"operation_id": 4, "operation_name": "Face Mill Datum (+X)", "feature_ids": [], "estimated_time": 0.4, "setup_required": 2},
+                {"operation_id": 5, "operation_name": "Rough Slot", "feature_ids": [2], "estimated_time": 1.1, "setup_required": 2},
+            ],
+        }
+        setups, stock = fbm_manufacturing_intelligence.compute_setups_and_stock(gd, "Aluminum 6061")
+        self.assertEqual(len(setups), 2)
+        self.assertEqual(setups[0]["name"], "Setup 1 — Top (+Z)")
+        self.assertEqual(setups[1]["name"], "Setup 2 — Right (+X)")
+        self.assertEqual(setups[0]["axis_label"], "+Z Axis")
+        self.assertEqual(setups[1]["axis_label"], "+X Axis")
+        self.assertEqual(set(setups[0]["feature_ids"]), {0, 1})
+        self.assertEqual(set(setups[1]["feature_ids"]), {2})
+        total_alloc = round(sum(s["cut_volume_cm3"] for s in setups), 2)
+        self.assertAlmostEqual(total_alloc, stock["total_cut_volume_cm3"], places=2)
+
+    def test_simulate_quote_normalizes_material_scaled_fbm_times(self):
+        from designs.models import Design
+        from quotes.pricing import simulate_quote_what_if
+
+        customer = User.objects.create_user(email="norm_cust@quotanic.com", password="Password123!", role=UserRole.CUSTOMER)
+        design = Design.objects.create(
+            customer=customer,
+            design_name="Ti Bracket",
+            material="Titanium Ti-6Al-4V",
+            quantity=1,
+            s3_file_key="designs/ti_bracket.step",
+            geometric_data={
+                "volume_cm3": 20.0,
+                "bbox_mm": [50.0, 50.0, 20.0],
+                "surface_area_cm2": 110.0,
+                "fbm_operations": [
+                    {"operation_id": 1, "operation_name": "Rough Pocket", "estimated_time": 60.0, "setup_required": 1},
+                ],
+            },
+        )
+        # Same material as design -> should NOT double-scale 60 min by 2.4x (approx $95/hr * 1hr = $95 machining)
+        sim_ti = simulate_quote_what_if(design, material="Titanium Ti-6Al-4V", quantity=1)
+        sim_al = simulate_quote_what_if(design, material="Aluminum 6061", quantity=1)
+        mach_ti = sim_ti["breakdown_per_unit"]["machining"]
+        mach_al = sim_al["breakdown_per_unit"]["machining"]
+        self.assertAlmostEqual(mach_ti, 95.0, delta=1.0)
+        self.assertLess(mach_al, mach_ti)
+        self.assertAlmostEqual(mach_al, 95.0 / 2.4, delta=1.5)
+
 
 class Tier1SmartViewTests(TestCase):
     def setUp(self):

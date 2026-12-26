@@ -990,6 +990,89 @@ class FBMManufacturingIntelligence:
                 })
             return setup_plan_mt, stock_analysis
 
+        # Respect authoritative multi-setup routing from PrismaticProcessPlanner
+        is_prismatic_plan = any(
+            str(op.get('operation_name') or '').startswith('Face Mill Datum (')
+            for op in operations
+        )
+        if len(explicit_setups) >= 1 and is_prismatic_plan:
+            axis_token_map = {
+                '+Z': ('Top (+Z)', '+Z Axis', [0.0, 0.0, 1.0]),
+                '-Z': ('Bottom (-Z)', '-Z Axis', [0.0, 0.0, -1.0]),
+                '+X': ('Right (+X)', '+X Axis', [1.0, 0.0, 0.0]),
+                '-X': ('Left (-X)', '-X Axis', [-1.0, 0.0, 0.0]),
+                '+Y': ('Back (+Y)', '+Y Axis', [0.0, 1.0, 0.0]),
+                '-Y': ('Front (-Y)', '-Y Axis', [0.0, -1.0, 0.0]),
+            }
+            feat_weight_map_pr: Dict[int, float] = {}
+            for idx, f in enumerate(features):
+                fid = int(f.get('feature_id', idx))
+                fvol = float(f.get('volume') or 0.0)
+                farea = float(f.get('area') or 0.0)
+                feat_weight_map_pr[fid] = fvol if fvol > 0 else (farea * 0.5 if farea > 0 else 10.0)
+
+            pr_groups: Dict[int, Dict] = {
+                s_num: {'feature_ids': set(), 'operation_count': 0, 'estimated_time_minutes': 0.0, 'axis_token': None}
+                for s_num in explicit_setups
+            }
+            for op in operations:
+                s_num = int(op.get('setup_required') or op.get('setup') or explicit_setups[0])
+                g = pr_groups[s_num]
+                g['operation_count'] += 1
+                g['estimated_time_minutes'] += float(op.get('estimated_time') or 0.0)
+                op_name = str(op.get('operation_name') or '')
+                if g['axis_token'] is None and op_name.startswith('Face Mill Datum (') and op_name.endswith(')'):
+                    g['axis_token'] = op_name[len('Face Mill Datum ('):-1].strip()
+                raw_fids = op.get('feature_ids') or ([] if op.get('feature_id') is None else [op.get('feature_id')])
+                for fid in raw_fids:
+                    if fid is not None:
+                        g['feature_ids'].add(int(fid))
+
+            raw_feat_weights_pr = [
+                sum(feat_weight_map_pr.get(fid, 10.0) for fid in pr_groups[s_num]['feature_ids'])
+                for s_num in explicit_setups
+            ]
+            if any(w > 0.0 for w in raw_feat_weights_pr):
+                weights_pr = raw_feat_weights_pr
+            else:
+                time_weights_pr = [pr_groups[s_num]['estimated_time_minutes'] for s_num in explicit_setups]
+                weights_pr = time_weights_pr if any(w > 0.0 for w in time_weights_pr) else [1.0 for _ in explicit_setups]
+            total_weight_pr = sum(weights_pr) or 1.0
+
+            setup_plan_pr: List[Dict] = []
+            running_cut_pr = 0.0
+            for idx, s_num in enumerate(explicit_setups):
+                g = pr_groups[s_num]
+                g_fids = sorted(g['feature_ids'])
+                if idx == len(explicit_setups) - 1:
+                    cut_vol = round(max(0.0, total_cut_volume_cm3 - running_cut_pr), 2)
+                else:
+                    cut_vol = round(total_cut_volume_cm3 * (weights_pr[idx] / total_weight_pr), 2)
+                    running_cut_pr += cut_vol
+
+                tok = g['axis_token'] or '+Z'
+                if tok in axis_token_map:
+                    disp_name, ax_label, s_dir = axis_token_map[tok]
+                    s_name = f'Setup {s_num} — {disp_name}'
+                else:
+                    s_name = f'Setup {s_num} — Indexed ({tok})'
+                    ax_label = tok
+                    s_dir = [0.0, 0.0, 1.0]
+
+                setup_plan_pr.append({
+                    'setup_id': f'prismatic_{s_num}',
+                    'setup_number': s_num,
+                    'name': s_name,
+                    'axis_label': ax_label,
+                    'direction': s_dir,
+                    'feature_ids': g_fids,
+                    'feature_count': len(g_fids),
+                    'operation_count': g['operation_count'],
+                    'estimated_time_minutes': round(g['estimated_time_minutes'], 2),
+                    'cut_volume_cm3': cut_vol,
+                })
+            return setup_plan_pr, stock_analysis
+
         spindle_coaxial_keywords = (
             'circular boss', 'turned taper', 'external thread', 'circular groove',
             'o-ring', 'through hole', 'tapered hole', 'chamfer', 'counterbore', 'countersink',

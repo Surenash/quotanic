@@ -391,6 +391,7 @@ def _compute_simulated_point(
     fin: Dict,
     lead: Dict,
     quantity: int,
+    base_machinability_mult: float = 1.0,
 ) -> Dict:
     qty = max(1, int(quantity))
     volume_cm3 = float(geom.get('volume_cm3') or 1.0)
@@ -440,15 +441,17 @@ def _compute_simulated_point(
             if 'thread' in str(op.get('feature_type') or op.get('operation_name') or '').lower()
             or 'tap' in str(op.get('feature_type') or op.get('operation_name') or '').lower()
         )
+        rel_mat_mult = mat['machinability_mult'] / max(float(base_machinability_mult or 1.0), 0.1)
     else:
         mrr = float(mach_cfg.get('material_removal_rate_cm3_min', 20.0) or 20.0)
         if mrr <= 0:
             mrr = 20.0
         base_min = max(0.5, (stock_vol_cm3 - volume_cm3) / mrr)
         thread_surcharge = 0.0
+        rel_mat_mult = mat['machinability_mult']
 
-    # Apply material machinability and tolerance speed penalty
-    eff_min = base_min * mat['machinability_mult'] * (1.0 + (tol['mult'] - 1.0) * 0.6)
+    # Apply relative material machinability and tolerance speed penalty
+    eff_min = base_min * rel_mat_mult * (1.0 + (tol['mult'] - 1.0) * 0.6)
     machining_cost_unit = (eff_min / 60.0) * hourly_rate + thread_surcharge
 
     # Setup amortized across quantity (extra setup multiplier for multi-setup parts)
@@ -558,24 +561,28 @@ def simulate_quote_what_if(
     eff_finish = surface_finish if surface_finish is not None else (getattr(design, 'surface_finish', None) or "As Machined")
     eff_lead = str(lead_time_tier or 'standard').lower()
 
+    design_mat = _resolve_simulator_material(getattr(design, 'material', None) or "Aluminum 6061", pf)
     mat = _resolve_simulator_material(eff_material, pf)
     tol = _resolve_simulator_tolerance(eff_tol)
     fin = _resolve_simulator_finish(eff_finish)
     lead = _resolve_simulator_lead_time(eff_lead)
 
     current = _compute_simulated_point(
-        geom=geom, pf=pf, mat=mat, tol=tol, fin=fin, lead=lead, quantity=eff_qty
+        geom=geom, pf=pf, mat=mat, tol=tol, fin=fin, lead=lead, quantity=eff_qty,
+        base_machinability_mult=design_mat['machinability_mult'],
     )
 
     # Quantity price-break curve
     break_qtys = sorted({1, 5, 10, 25, 50, 100, eff_qty})
     single_unit_price = _compute_simulated_point(
-        geom=geom, pf=pf, mat=mat, tol=tol, fin=fin, lead=lead, quantity=1
+        geom=geom, pf=pf, mat=mat, tol=tol, fin=fin, lead=lead, quantity=1,
+        base_machinability_mult=design_mat['machinability_mult'],
     )["unit_price_usd"]
     quantity_breaks = []
     for bq in break_qtys:
         pt = _compute_simulated_point(
-            geom=geom, pf=pf, mat=mat, tol=tol, fin=fin, lead=lead, quantity=bq
+            geom=geom, pf=pf, mat=mat, tol=tol, fin=fin, lead=lead, quantity=bq,
+            base_machinability_mult=design_mat['machinability_mult'],
         )
         savings_pct = round(max(0.0, (1.0 - (pt["unit_price_usd"] / single_unit_price)) * 100.0), 1) if single_unit_price > 0 else 0.0
         quantity_breaks.append({
