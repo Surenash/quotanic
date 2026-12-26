@@ -3,7 +3,7 @@ Material Database Module
 Material-specific machining parameters for FBM system
 """
 
-from typing import Dict, List, Tuple, Optional
+from typing import Dict, List, Tuple, Optional, Union
 from dataclasses import dataclass
 from enum import Enum
 
@@ -91,6 +91,29 @@ class MaterialProperties:
     chip_formation: str  # Continuous, Discontinuous, Segmented
     thermal_conductivity: float  # W/m·K
     heat_affected: bool  # True if work hardening/heat affected
+
+
+@dataclass
+class MaterialCuttingProfile:
+    """Normalized cutting profile derived from MaterialDatabase for process planners."""
+    material_type: MaterialType
+    material_name: str
+    machinability_rating: int
+    coolant: str
+    vc_rough: float
+    vc_finish: float
+    vc_drill: float
+    vc_thread: float
+    fz_rough: float
+    fz_finish: float
+    f_turn_rough: float
+    f_turn_finish: float
+    f_drill: float
+    doc_factor: float
+    stepover_factor: float
+    peck_factor: float
+    time_scale: float
+    thread_pass_mult: float
 
 
 class MaterialDatabase:
@@ -501,11 +524,6 @@ class MaterialDatabase:
         """Get properties for a material"""
         return self.materials.get(material)
     
-    def get_cutting_parameters(self, material: MaterialType, 
-                               tool_material: ToolMaterial = ToolMaterial.CARBIDE) -> Optional[CuttingParameters]:
-        """Get recommended cutting parameters for material/tool combination"""
-        return self.cutting_params.get((material, tool_material))
-    
     def get_recommended_cutting_speed(self, material: MaterialType, 
                                      tool_material: ToolMaterial = ToolMaterial.CARBIDE,
                                      operation_type: str = "roughing") -> float:
@@ -677,6 +695,128 @@ class MaterialDatabase:
             params = self.get_default_cutting_parameters(material)
         
         return params
+
+    def resolve_material_type(self, material: Optional[Union[str, MaterialType]]) -> MaterialType:
+        """Fuzzy-resolve a free-form material string or enum to a canonical MaterialType."""
+        if isinstance(material, MaterialType):
+            return material
+        if not material:
+            return MaterialType.STEEL_MILD
+
+        raw = str(material).strip().lower()
+        if not raw:
+            return MaterialType.STEEL_MILD
+
+        for mat in MaterialType:
+            if raw == mat.value.lower() or raw == mat.name.lower():
+                return mat
+
+        keyword_rules = (
+            # Aluminum alloys
+            (("7075",), MaterialType.ALUMINUM_7075),
+            (("2024",), MaterialType.ALUMINUM_2024),
+            (("5083",), MaterialType.ALUMINUM_5083),
+            (("mic-6", "mic6"), MaterialType.ALUMINUM_MIC6),
+            (("6061", "aluminum", "aluminium"), MaterialType.ALUMINUM_6061),
+            # Stainless steels
+            (("17-4", "17_4"), MaterialType.STEEL_STAINLESS_17_4PH),
+            (("316",), MaterialType.STEEL_STAINLESS_316),
+            (("304", "stainless"), MaterialType.STEEL_STAINLESS_304),
+            # Tool & carbon/alloy steels
+            (("tool steel",), MaterialType.STEEL_TOOL),
+            (("d2",), MaterialType.STEEL_TOOL),
+            (("a2",), MaterialType.STEEL_A2),
+            (("o1",), MaterialType.STEEL_O1),
+            (("4140",), MaterialType.STEEL_4140),
+            (("1045",), MaterialType.STEEL_1045),
+            (("1018", "mild", "carbon", "steel"), MaterialType.STEEL_MILD),
+            # Exotic & non-ferrous
+            (("ti-6al-4v", "6al-4v", "6al4v", "grade 5"), MaterialType.TITANIUM_6AL4V),
+            (("grade 2", "cp", "titanium"), MaterialType.TITANIUM_CP),
+            (("inconel",), MaterialType.INCONEL_718),
+            (("monel",), MaterialType.MONEL_400),
+            (("brass",), MaterialType.BRASS),
+            (("bronze",), MaterialType.BRONZE),
+            (("copper",), MaterialType.COPPER),
+            # Engineering plastics & composites
+            (("delrin", "acetal", "pom"), MaterialType.PLASTIC_DELRIN),
+            (("peek",), MaterialType.PLASTIC_PEEK),
+            (("nylon",), MaterialType.PLASTIC_NYLON),
+            (("polycarbonate",), MaterialType.PLASTIC_POLYCARBONATE),
+            (("ultem", "pei"), MaterialType.PLASTIC_ULTEM),
+            (("abs", "plastic"), MaterialType.PLASTIC_ABS),
+            (("carbon fiber", "cfrp"), MaterialType.CARBON_FIBER),
+            (("g10", "fr4", "fiberglass"), MaterialType.G10_FR4),
+        )
+        for tokens, mat_type in keyword_rules:
+            if any(tok in raw for tok in tokens):
+                return mat_type
+        if raw == "pc":
+            return MaterialType.PLASTIC_POLYCARBONATE
+        return MaterialType.STEEL_MILD
+
+    def get_machining_profile(
+        self,
+        material: Optional[Union[str, MaterialType]] = None,
+        tool_material: ToolMaterial = ToolMaterial.CARBIDE,
+    ) -> MaterialCuttingProfile:
+        """Build a normalized, material-aware cutting profile anchored to STEEL_MILD."""
+        mat = self.resolve_material_type(material)
+        params = self.get_cutting_parameters(mat, tool_material) or self.get_default_cutting_parameters(mat)
+        props = self.get_material_properties(mat)
+        rating = int(props.machinability_rating) if props else 6
+
+        vc_rough = params.cutting_speed_min + (params.cutting_speed_max - params.cutting_speed_min) * 0.4
+        vc_finish = params.cutting_speed_max
+        vc_drill = max(15.0, vc_rough * 0.55)
+        vc_thread = max(15.0, vc_rough * 0.65)
+
+        fz_rough = params.feed_per_tooth_max * 0.8
+        fz_finish = params.feed_per_tooth_min
+        f_turn_rough = round(min(0.35, max(0.10, fz_rough * 1.4)), 3)
+        f_turn_finish = round(min(0.18, max(0.04, fz_finish * 1.6)), 3)
+        f_drill = round(min(0.22, max(0.04, fz_rough * 0.85)), 3)
+
+        if rating >= 8:
+            peck_factor = 1.2
+            thread_pass_mult = 0.8
+        elif rating >= 6:
+            peck_factor = 0.65
+            thread_pass_mult = 1.0
+        elif rating >= 4:
+            peck_factor = 0.45
+            thread_pass_mult = 1.35
+        else:
+            peck_factor = 0.45
+            thread_pass_mult = 1.6
+
+        steel_params = self.get_cutting_parameters(MaterialType.STEEL_MILD, ToolMaterial.CARBIDE) or self.get_default_cutting_parameters(MaterialType.STEEL_MILD)
+        steel_vc_rough = steel_params.cutting_speed_min + (steel_params.cutting_speed_max - steel_params.cutting_speed_min) * 0.4
+        steel_fz_rough = steel_params.feed_per_tooth_max * 0.8
+        steel_mrr_idx = steel_vc_rough * steel_fz_rough * steel_params.depth_of_cut_factor
+        mat_mrr_idx = vc_rough * fz_rough * params.depth_of_cut_factor
+        time_scale = round(min(max(steel_mrr_idx / max(mat_mrr_idx, 1e-6), 0.35), 3.2), 3)
+
+        return MaterialCuttingProfile(
+            material_type=mat,
+            material_name=mat.value,
+            machinability_rating=rating,
+            coolant=params.coolant_type,
+            vc_rough=round(vc_rough, 1),
+            vc_finish=round(vc_finish, 1),
+            vc_drill=round(vc_drill, 1),
+            vc_thread=round(vc_thread, 1),
+            fz_rough=round(fz_rough, 4),
+            fz_finish=round(fz_finish, 4),
+            f_turn_rough=f_turn_rough,
+            f_turn_finish=f_turn_finish,
+            f_drill=f_drill,
+            doc_factor=round(float(params.depth_of_cut_factor), 3),
+            stepover_factor=round(float(params.stepover_factor), 3),
+            peck_factor=peck_factor,
+            time_scale=time_scale,
+            thread_pass_mult=thread_pass_mult,
+        )
     
     def list_all_materials(self) -> List[Tuple[str, str, int]]:
         """List all materials with category and machinability"""
@@ -691,6 +831,11 @@ class MaterialDatabase:
 
 # Singleton instance
 material_db = MaterialDatabase()
+
+
+def resolve_material_type(material: Optional[Union[str, MaterialType]]) -> MaterialType:
+    """Module-level helper to resolve a material name or enum to MaterialType."""
+    return material_db.resolve_material_type(material)
 
 
 # Example usage

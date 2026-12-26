@@ -1,3 +1,23 @@
+# Material-Aware Cutting Parameters & Multi-Setup PrismaticProcessPlanner
+
+- [x] Remove duplicate `get_cutting_parameters` in `material_database.py`; add `MaterialCuttingProfile`, `resolve_material_type`, and `get_machining_profile` anchored to `STEEL_MILD` (`time_scale = 1.0`)
+- [x] Wire `MaterialCuttingProfile` into `MillTurnProcessPlanner` (`Vc`, feeds, DOC, peck factor, thread pass multiplier, coolant, and cycle-time scaling across Stages 10–110)
+- [x] Create `manfacquot/FBM/prismatic_planner.py` (`PrismaticProcessPlanner`: greedy set-cover setup clustering for 3-axis / 3+2 / 5-axis, Stages 10–90 precedence DAG, coaxial hole dedup + nearest-neighbor canned cycles, L/D reach derating, rest machining, `validate_prismatic_plan`)
+- [x] Forward `material` and route prismatic parts through `PrismaticProcessPlanner` in `FBM_advanced.py`, `designs/fbm_integration.py`, and `designs/tasks.py`
+- [x] Add 3 regression tests in `designs/test_smart_view.py` and verify via `py_compile`, OpenCASCADE Docker (`Bit tool.STEP`, `cube_10mm.step`, and procedural prismatic housing), and 35/35 Django tests
+
+## Review (Material-Aware Cutting Parameters & PrismaticProcessPlanner)
+- **OpenCASCADE Docker (`quotanic-occ-test:latest`):**
+  - `Bit tool.STEP` regression check: **8/8 acceptance criteria PASS** (`Mild Steel (1018)`: 2 setups, 18 ops, `14.49 min`).
+  - `Bit tool.STEP` material scaling (2 setups, 18 ops): **Aluminum 6061** `6.12 min` (`flat=0.62m`) < **Steel 4140** `18.03 min` (`flat=2.22m`) < **Titanium 6Al-4V** `45.46 min` (`flat=5.70m`).
+  - Procedural multi-setup prismatic housing (22 features, 6 patterns, **3 setups** `+Z`/`+X`/`+Y`, **16 ops**): **Aluminum 6061** `5.74 min` < **Steel 4140** `23.09 min` < **Titanium 6Al-4V** `91.99 min`. All setups start with `Face Mill Datum`, rough/drill strictly precede finish/deburr.
+  - `cube_10mm.step` non-regression: `6 features, 0 ops, 0 setups`.
+- **Tests & Syntax:**
+  - `py_compile`: passed across all 7 modified/created Python files.
+  - Django suites (`designs.test_smart_view` + 4 audit suites): **35/35 OK** (`10.079s`, `System check identified no issues`).
+
+---
+
 # Mill-Turn FBM, AFR & Quoting Engine Refactor
 
 - [x] Extend `ToolType`/`MachiningStrategy` enums in `FBM_core.py` and add `OPEN_FLAT` in `FBM_advanced.py`

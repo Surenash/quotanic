@@ -2688,15 +2688,17 @@ class AdvancedToolpathGenerator(ToolpathGenerator):
 class AdvancedMachiningProcessPlanner:
     """Advanced FBM planner"""
 
-    def __init__(self, filepath: str):
+    def __init__(self, filepath: str, material: Optional[Any] = None):
         self.filepath = filepath
+        self.material = material
         self.recognizer = AdvancedFeatureRecognitionEngine(filepath)
         self.features = []
         self.operations = []
         self.patterns = []
 
-    def process(self) -> Dict:
-        """Run advanced FBM process with Mill-Turn routing for rotational parts."""
+    def process(self, material: Optional[Any] = None) -> Dict:
+        """Run advanced FBM process with Mill-Turn and Prismatic multi-setup planners."""
+        active_material = material if material is not None else self.material
         print("="*80)
         print("ADVANCED FBM SYSTEM")
         print("="*80)
@@ -2710,61 +2712,22 @@ class AdvancedMachiningProcessPlanner:
         from mill_turn_planner import MillTurnProcessPlanner
         if MillTurnProcessPlanner.is_mill_turn_part(self.features):
             print("\nDetected rotational/mill-turn part — running MillTurnProcessPlanner...")
-            mt_planner = MillTurnProcessPlanner(self.features, self.recognizer.shape)
+            mt_planner = MillTurnProcessPlanner(self.features, self.recognizer.shape, material=active_material)
             self.operations = mt_planner.build_plan()
             raw_count = len(self.operations)
-            print(f"Generated {len(self.operations)} validated operations across {mt_planner.num_setups} setup(s)")
+            num_setups = mt_planner.num_setups
+            print(f"Generated {len(self.operations)} validated operations across {num_setups} setup(s) [{mt_planner.material_name}]")
         else:
-            print("\nGenerating prismatic toolpaths...")
-            generator = AdvancedToolpathGenerator(self.features)
-            raw_operations = generator.generate_all_advanced_operations()
-            raw_count = len(raw_operations)
-            print(f"Generated {len(raw_operations)} raw operations")
-
-            # AGGREGATION LOGIC: Group identical prismatic operations
-            grouped_ops = {}
-            for op in raw_operations:
-                assert op.tool_diameter > 0.0, f"Invalid tool_diameter={op.tool_diameter} on op '{op.operation_name}'"
-                key = (
-                    op.strategy,
-                    op.tool_type,
-                    round(op.tool_diameter, 2),
-                    round(op.depth_of_cut, 2)
-                )
-                fid = getattr(op.feature, 'feature_id', None) if op.feature is not None else None
-                if key not in grouped_ops:
-                    grouped_ops[key] = {
-                        'op': op,
-                        'count': 1,
-                        'total_time': op.estimated_time,
-                        'feature_ids': [fid] if fid is not None else []
-                    }
-                else:
-                    grouped_ops[key]['count'] += 1
-                    grouped_ops[key]['total_time'] += op.estimated_time
-                    if fid is not None:
-                        grouped_ops[key]['feature_ids'].append(fid)
-
-            self.operations = []
-            for key, data in grouped_ops.items():
-                op = data['op']
-                count = data['count']
-                new_name = op.operation_name
-                if count > 1:
-                    if "Drill" in new_name:
-                        new_name = f"Drill {count}x {round(op.tool_diameter, 2)}mm Holes"
-                    else:
-                        new_name = f"{op.operation_name} ({count} features)"
-                op.operation_id = len(self.operations) + 1
-                op.operation_name = new_name
-                op.estimated_time = round(data['total_time'], 2)
-                op.notes = f"Grouped {count} identical features. " + op.notes if count > 1 else op.notes
-                op.feature_ids = sorted({fid for fid in data['feature_ids'] if fid is not None})
-                self.operations.append(op)
+            from prismatic_planner import PrismaticProcessPlanner
+            print("\nDetected prismatic part — running PrismaticProcessPlanner...")
+            pr_planner = PrismaticProcessPlanner(self.features, self.recognizer.shape, material=active_material)
+            self.operations = pr_planner.build_plan()
+            raw_count = len(self.operations)
+            num_setups = pr_planner.num_setups
+            print(f"Generated {len(self.operations)} validated operations across {num_setups} setup(s) [{pr_planner.material_name}]")
 
         print(f"Aggregated into {len(self.operations)} process steps")
         total_time = sum(op.estimated_time for op in self.operations)
-        setups = set(op.setup_required for op in self.operations)
         metrics = self.recognizer.get_overall_metrics()
         return {
             'features': self.features,
@@ -2777,7 +2740,7 @@ class AdvancedMachiningProcessPlanner:
                 'total_patterns': len(self.patterns),
                 'estimated_total_time_minutes': round(total_time, 2),
                 'estimated_total_time_hours': round(total_time / 60, 2),
-                'number_of_setups': len(setups),
+                'number_of_setups': num_setups,
                 'total_volume_cm3': metrics['total_volume_cm3'],
                 'bbox_mm': metrics['bbox_mm'],
                 'surface_area_cm2': metrics['surface_area_cm2']

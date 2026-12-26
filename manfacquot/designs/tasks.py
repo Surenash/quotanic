@@ -349,9 +349,9 @@ def perform_fbm_analysis(file_path, file_extension, material="Aluminum", quantit
     try:
         # Run FBM analysis
         if return_planner:
-            fbm_result, planner = fbm_analyzer.analyze_file(file_path, return_planner=True)
+            fbm_result, planner = fbm_analyzer.analyze_file(file_path, return_planner=True, material=material)
         else:
-            fbm_result = fbm_analyzer.analyze_file(file_path)
+            fbm_result = fbm_analyzer.analyze_file(file_path, material=material)
             planner = None
         
         if not fbm_result.get('fbm_available', False):

@@ -84,13 +84,14 @@ class FBMAnalyzer:
         if not _load_fbm_modules():
             raise RuntimeError("FBM system is not available. Check FBM module imports.")
     
-    def analyze_file(self, file_path: str, return_planner: bool = False):
+    def analyze_file(self, file_path: str, return_planner: bool = False, material: Optional[str] = None):
         """
         Run complete FBM analysis on CAD file
         
         Args:
             file_path: Path to STEP/IGES file
             return_planner: If True, returns (analysis_result, planner) tuple
+            material: Optional material name for material-aware cutting parameters
             
         Returns:
             Dict containing:
@@ -101,15 +102,15 @@ class FBMAnalyzer:
                 - cost_estimate: Cost breakdown
                 - summary: Summary statistics
         """
-        logger.info(f"Starting FBM analysis for {file_path}")
+        logger.info(f"Starting FBM analysis for {file_path} (material={material})")
         
         try:
             _load_fbm_modules()
             # Initialize FBM planner
-            planner = AdvancedMachiningProcessPlanner(file_path)
+            planner = AdvancedMachiningProcessPlanner(file_path, material=material)
             
             # Run analysis
-            result = planner.process()
+            result = planner.process(material=material)
             
             # Extract and format data
             analysis_result = {

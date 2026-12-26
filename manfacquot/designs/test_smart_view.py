@@ -595,6 +595,174 @@ class SmartViewFBMRegressionTests(TestCase):
         self.assertIn("Face Raw", seqs["Setup & Parting"])
         self.assertIn("Transfer to Sub-Spindle", seqs["Setup & Parting"])
 
+    def test_material_database_resolve_and_cutting_profile(self):
+        import os
+        import sys
+
+        fbm_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "FBM")
+        if fbm_dir not in sys.path:
+            sys.path.insert(0, fbm_dir)
+        from material_database import MaterialType, material_db, resolve_material_type
+
+        self.assertEqual(resolve_material_type("Aluminum 6061-T6"), MaterialType.ALUMINUM_6061)
+        self.assertEqual(resolve_material_type("4140 alloy steel"), MaterialType.STEEL_4140)
+        self.assertEqual(resolve_material_type("Titanium Ti-6Al-4V"), MaterialType.TITANIUM_6AL4V)
+        self.assertEqual(resolve_material_type("316L Stainless"), MaterialType.STEEL_STAINLESS_316)
+        self.assertEqual(resolve_material_type("Delrin"), MaterialType.PLASTIC_DELRIN)
+        self.assertEqual(resolve_material_type("unknown-exotic"), MaterialType.STEEL_MILD)
+
+        p_al = material_db.get_machining_profile("Aluminum 6061")
+        p_4140 = material_db.get_machining_profile("Steel 4140")
+        p_ti = material_db.get_machining_profile("Titanium 6Al-4V")
+        p_mild = material_db.get_machining_profile("Mild Steel (1018)")
+
+        self.assertAlmostEqual(p_mild.time_scale, 1.0, places=3)
+        self.assertLess(p_al.time_scale, p_4140.time_scale)
+        self.assertLess(p_4140.time_scale, p_ti.time_scale)
+        self.assertGreater(p_al.vc_rough, p_4140.vc_rough)
+        self.assertGreater(p_4140.vc_rough, p_ti.vc_rough)
+        self.assertGreater(p_al.peck_factor, p_ti.peck_factor)
+        self.assertLess(p_al.thread_pass_mult, p_ti.thread_pass_mult)
+
+    def test_mill_turn_planner_scales_cycle_time_by_material(self):
+        import os
+        import sys
+        from types import SimpleNamespace
+
+        fbm_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "FBM")
+        if fbm_dir not in sys.path:
+            sys.path.insert(0, fbm_dir)
+        from FBM_core import MachiningStrategy
+        from mill_turn_planner import MillTurnProcessPlanner
+
+        class _EnumLike:
+            def __init__(self, val):
+                self.value = val
+
+        def _f(fid, ftype, center, axis=(0.0, 1.0, 0.0), dia=0.0, depth=0.0, width=0.0, area=100.0, is_ext=True, **kw):
+            geom = {"center": center, "axis": axis, "is_external": is_ext}
+            if "min_diameter" in kw:
+                geom["min_diameter"] = kw.pop("min_diameter")
+            return SimpleNamespace(
+                feature_id=fid,
+                feature_type=_EnumLike(ftype),
+                geometry=geom,
+                diameter=dia,
+                depth=depth,
+                width=width,
+                area=area,
+                orientation={"x": axis[0], "y": axis[1], "z": axis[2]},
+                **kw,
+            )
+
+        feats = [
+            _f(0, "External Thread", (0.0, 5.0, 0.0), dia=18.0, depth=12.0, thread_pitch=1.5, thread_type="M18x1.5"),
+            _f(1, "Circular Boss", (0.0, 20.0, 0.0), dia=30.0, depth=20.0, area=1884.0),
+            _f(2, "Through Hole", (0.0, 25.0, 0.0), dia=16.0, depth=50.0, is_ext=False, area=2500.0),
+            _f(3, "Turned Taper", (0.0, 55.0, 0.0), dia=24.0, depth=30.0, min_diameter=14.0, area=1800.0),
+            _f(4, "Open Flat", (0.0, 20.0, 12.0), axis=(0.0, 0.0, 1.0), width=10.0, length=12.0, depth=3.0),
+        ]
+
+        ops_al = MillTurnProcessPlanner(feats, material="Aluminum 6061").build_plan()
+        ops_4140 = MillTurnProcessPlanner(feats, material="Steel 4140").build_plan()
+        ops_ti = MillTurnProcessPlanner(feats, material="Titanium 6Al-4V").build_plan()
+
+        t_al = sum(o.estimated_time for o in ops_al)
+        t_4140 = sum(o.estimated_time for o in ops_4140)
+        t_ti = sum(o.estimated_time for o in ops_ti)
+
+        self.assertLess(t_al, t_4140)
+        self.assertLess(t_4140, t_ti)
+
+        thr_al = [o for o in ops_al if o.strategy == MachiningStrategy.THREAD_TURNING][0]
+        thr_ti = [o for o in ops_ti if o.strategy == MachiningStrategy.THREAD_TURNING][0]
+        self.assertLess(thr_al.number_of_passes, thr_ti.number_of_passes)
+        self.assertEqual(thr_al.coolant, "Mist")
+        self.assertEqual(thr_ti.coolant, "Flood")
+
+    def test_prismatic_planner_multi_setup_dag_and_material_scaling(self):
+        import os
+        import sys
+        from types import SimpleNamespace
+
+        fbm_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "FBM")
+        if fbm_dir not in sys.path:
+            sys.path.insert(0, fbm_dir)
+        from FBM_core import MachiningStrategy, ToolType
+        from prismatic_planner import PrismaticProcessPlanner
+
+        class _EnumLike:
+            def __init__(self, val):
+                self.value = val
+
+        def _f(fid, ftype, center, normal, dia=0.0, depth=0.0, width=0.0, length=0.0, area=200.0, vol=0.0, radius=0.0, tol="Standard", **kw):
+            geom = {"center": center, "normal": normal, "axis": normal, "radius": radius}
+            return SimpleNamespace(
+                feature_id=fid,
+                feature_type=_EnumLike(ftype),
+                geometry=geom,
+                diameter=dia,
+                depth=depth,
+                width=width,
+                length=length,
+                area=area,
+                volume=vol,
+                tolerance=tol,
+                orientation={"x": normal[0], "y": normal[1], "z": normal[2]},
+                accessibility="Top",
+                **kw,
+            )
+
+        # Pure planar cube -> 0 ops, 0 setups
+        cube_feats = [
+            _f(i, "Planar Face", (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), area=100.0)
+            for i in range(6)
+        ]
+        cube_p = PrismaticProcessPlanner(cube_feats, material="Aluminum 6061")
+        self.assertEqual(cube_p.build_plan(), [])
+        self.assertEqual(cube_p.num_setups, 0)
+
+        # Multi-setup prismatic housing (+Z, -Z, +X, and 5-axis angled hole)
+        feats = [
+            _f(0, "Planar Face", (0.0, 0.0, 20.0), (0.0, 0.0, 1.0), area=6000.0),
+            _f(1, "Rectangular Pocket", (0.0, 0.0, 12.0), (0.0, 0.0, 1.0), width=40.0, length=60.0, depth=12.0, vol=28800.0, radius=2.0),
+            _f(2, "Through Hole", (-25.0, -20.0, 10.0), (0.0, 0.0, 1.0), dia=6.0, depth=20.0),
+            _f(3, "Through Hole", (25.0, -20.0, 10.0), (0.0, 0.0, -1.0), dia=6.0, depth=20.0),  # opposite -Z absorbed into +Z!
+            _f(4, "Through Hole", (25.0, 20.0, 10.0), (0.0, 0.0, 1.0), dia=6.0, depth=20.0),
+            _f(5, "Threaded Hole", (0.0, 0.0, 10.0), (0.0, 0.0, 1.0), dia=8.0, depth=16.0, thread_pitch=1.25),
+            _f(6, "Rectangular Pocket", (0.0, 0.0, -10.0), (0.0, 0.0, -1.0), width=30.0, length=40.0, depth=8.0, vol=9600.0),
+            _f(7, "Slot", (40.0, 0.0, 0.0), (1.0, 0.0, 0.0), width=10.0, length=35.0, depth=6.0, vol=2100.0),
+            _f(8, "Blind Hole", (20.0, 20.0, 10.0), (0.5, 0.0, 0.866), dia=5.0, depth=12.0),
+            _f(9, "Chamfer", (0.0, 0.0, 20.0), (0.0, 0.0, 1.0), width=1.0, depth=1.0),
+        ]
+
+        p_al = PrismaticProcessPlanner(feats, material="Aluminum 6061")
+        ops_al = p_al.build_plan()
+        p_ti = PrismaticProcessPlanner(feats, material="Titanium 6Al-4V")
+        ops_ti = p_ti.build_plan()
+
+        self.assertEqual(p_al.num_setups, 4)  # +Z, -Z, +X, 3+2/5-Axis
+        self.assertTrue(p_al.requires_5axis)
+        self.assertTrue(all(o.tool_diameter > 0.0 for o in ops_al))
+
+        # Verify through-hole consolidation: all 3 Ø6mm holes (including -Z) share ONE Setup 1 drill op
+        d6_ops = [o for o in ops_al if o.tool_type == ToolType.DRILL and abs(o.tool_diameter - 6.0) < 0.2]
+        self.assertEqual(len(d6_ops), 1)
+        self.assertEqual(set(d6_ops[0].feature_ids), {2, 3, 4})
+
+        # Verify rest machining triggered for R2.0mm corner inside wide pocket
+        self.assertTrue(any("Rest Machine" in o.operation_name for o in ops_al))
+
+        # Verify Tap runs strictly after Drill in Setup 1
+        s1_ops = [o for o in ops_al if o.setup_required == 1]
+        self.assertEqual(s1_ops[0].strategy, MachiningStrategy.FACING)
+        drill_p = max(o.priority for o in s1_ops if o.strategy in (MachiningStrategy.DRILLING, MachiningStrategy.PECK_DRILLING))
+        tap_p = min(o.priority for o in s1_ops if o.strategy == MachiningStrategy.TAPPING)
+        self.assertLess(drill_p, tap_p)
+
+        # Verify material scaling: Al < Ti
+        self.assertLess(sum(o.estimated_time for o in ops_al), sum(o.estimated_time for o in ops_ti))
+
 
 class Tier1SmartViewTests(TestCase):
     def setUp(self):
