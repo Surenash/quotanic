@@ -606,6 +606,10 @@ const SmartViewPage: React.FC = () => {
                   showViewCube={true}
                   showStockBox={showStockBox}
                   stockBoxMm={stockBoxMm}
+                  stockType={stockAnalysis?.stock_type}
+                  stockAxis={stockAnalysis?.stock_axis}
+                  stockDiameterMm={stockAnalysis?.stock_diameter_mm}
+                  stockLengthMm={stockAnalysis?.stock_length_mm}
                   sectionPlane={sectionPlane}
                   measureMode={measureMode}
                   measurements={measurements}
@@ -817,11 +821,11 @@ const SmartViewPage: React.FC = () => {
                     </div>
                   )}
 
-                  {/* Bottom-Right Canvas Live HUD (Selection + File/Stock Properties) */}
+                  {/* Top-Right Canvas Live HUD (below ViewCube — never collides with bottom toolbar) */}
                   <div
                     style={{
                       position: 'absolute',
-                      bottom: sectionPlane.enabled ? '106px' : '62px',
+                      top: '132px',
                       right: '14px',
                       width: '188px',
                       backgroundColor: 'rgba(13, 15, 23, 0.84)',

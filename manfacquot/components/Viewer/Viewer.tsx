@@ -42,6 +42,10 @@ interface ViewerProps {
   showViewCube?: boolean;
   showStockBox?: boolean;
   stockBoxMm?: [number, number, number] | null;
+  stockType?: string | null;
+  stockAxis?: 'X' | 'Y' | 'Z' | null;
+  stockDiameterMm?: number | null;
+  stockLengthMm?: number | null;
   sectionPlane?: SectionPlaneState;
   measureMode?: boolean;
   measurements?: MeasurementItem[];
@@ -80,6 +84,10 @@ const Viewer: React.FC<ViewerProps> = ({
   showViewCube = false,
   showStockBox = false,
   stockBoxMm = null,
+  stockType = null,
+  stockAxis = null,
+  stockDiameterMm = null,
+  stockLengthMm = null,
   sectionPlane,
   measureMode = false,
   measurements,
@@ -385,6 +393,10 @@ const Viewer: React.FC<ViewerProps> = ({
                 showViewCube={showViewCube}
                 showStockBox={showStockBox}
                 stockBoxMm={stockBoxMm}
+                stockType={stockType}
+                stockAxis={stockAxis}
+                stockDiameterMm={stockDiameterMm}
+                stockLengthMm={stockLengthMm}
                 sectionPlane={sectionPlane}
                 measureMode={measureMode}
                 measurements={measurements}

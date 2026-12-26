@@ -1,3 +1,18 @@
+# Algorithmic Raw Stock Sizing, Cylindrical 3D Stock Overlay & HUD Layout Fix
+
+- [x] Add `_select_standard_round_bar_mm()` and update `compute_setups_and_stock()` in `designs/fbm_manufacturing_intelligence.py` (standard metric bar snapping, OD/length-scaled allowances, `stock_axis` voting over `turned_features` with bbox fallback, proportional per-axis Plate/Block allowances)
+- [x] Add `stock_axis` to `StockAnalysis` in `pages/SmartViewPage/types.ts` and forward `stockType`/`stockAxis`/`stockDiameterMm`/`stockLengthMm` through `Viewer.tsx` to `Scene.tsx`
+- [x] Render axis-aligned `THREE.CylinderGeometry` with end-cap rings, 4 axial generator lines, and `Ø` / `L` labels for `Round Bar` parts (with legacy `stockDims` axis inference fallback) while keeping `BoxGeometry` for `Plate / Block`
+- [x] Reposition `SELECTION DATA / PART PROPERTIES` HUD card below the ViewCube (`top: 132px, right: 14px`) in `SmartViewPage/index.tsx` so it never collides with the bottom toolbar
+- [x] Add assertions for Y-axis `Ø32.0 × 95.0 mm`, X-axis `Ø50.0 × 125.0 mm`, and proportional Plate/Block allowances in `designs/test_smart_view.py`; verify via `py_compile`, Django tests, and `vite build`
+
+## Review (Raw Stock Sizing, 3D Cylinder Overlay & HUD Fix)
+- **`py_compile`:** Passed on `designs/fbm_manufacturing_intelligence.py` and `designs/test_smart_view.py`.
+- **Django tests** (`designs.test_smart_view` + 4 audit suites): **36/36 OK** (`14.769s`, `System check identified no issues`).
+- **Frontend build** (`VITE_API_BASE_URL="" npm run build`): **exit 0** (`15.92s`).
+
+---
+
 # Material-Aware Cutting Parameters & Multi-Setup PrismaticProcessPlanner
 
 - [x] Remove duplicate `get_cutting_parameters` in `material_database.py`; add `MaterialCuttingProfile`, `resolve_material_type`, and `get_machining_profile` anchored to `STEEL_MILD` (`time_scale = 1.0`)

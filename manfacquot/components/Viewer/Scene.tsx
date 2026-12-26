@@ -46,6 +46,10 @@ interface SceneProps {
   showViewCube?: boolean;
   showStockBox?: boolean;
   stockBoxMm?: [number, number, number] | null;
+  stockType?: string | null;
+  stockAxis?: 'X' | 'Y' | 'Z' | null;
+  stockDiameterMm?: number | null;
+  stockLengthMm?: number | null;
   sectionPlane?: SectionPlaneState;
   measureMode?: boolean;
   measurements?: MeasurementItem[];
@@ -68,7 +72,9 @@ const Scene: React.FC<SceneProps> = ({
   featureCategoryColors, featureDifficultyMap, colorMode,
   xrayMode, focusTarget, onFeatureClick, onFeatureHover,
   showEdges = false, showViewCube = false, showStockBox = false,
-  stockBoxMm = null, sectionPlane, measureMode = false,
+  stockBoxMm = null, stockType = null, stockAxis = null,
+  stockDiameterMm = null, stockLengthMm = null,
+  sectionPlane, measureMode = false,
   measurements = [], pendingMeasurePoint = null,
   onMeasurePointClick, onRemoveMeasurement, unitSystem = 'mm',
 }) => {
@@ -279,26 +285,97 @@ const Scene: React.FC<SceneProps> = ({
     };
   }, [sectionPlane, modelBounds, modelSize]);
 
-  // Stock bounding box geometry (outside <Center>, never alters part centering)
+  // Stock envelope geometry (outside <Center>, never alters part centering)
   const stockDims: [number, number, number] = useMemo(() => {
     if (stockBoxMm && stockBoxMm[0] > 0 && stockBoxMm[1] > 0 && stockBoxMm[2] > 0) {
       return stockBoxMm;
     }
-    return [modelSize.x + 6, modelSize.y + 6, modelSize.z + 6];
+    return [modelSize.x + 4, modelSize.y + 4, modelSize.z + 4];
   }, [stockBoxMm, modelSize]);
 
+  const roundBarSpec = useMemo(() => {
+    const isRound = Boolean((stockType || '').toLowerCase().includes('round bar'));
+    if (!isRound) return null;
+
+    let axis: 'X' | 'Y' | 'Z';
+    if (stockAxis === 'X' || stockAxis === 'Y' || stockAxis === 'Z') {
+      axis = stockAxis;
+    } else {
+      // Infer spindle axis from closest perpendicular stockDims pair (handles legacy DB rows)
+      const [dx, dy, dz] = stockDims;
+      const dX = Math.abs(dy - dz);
+      const dY = Math.abs(dx - dz);
+      const dZ = Math.abs(dx - dy);
+      if (dX <= dY && dX <= dZ) axis = 'X';
+      else if (dY <= dZ) axis = 'Y';
+      else axis = 'Z';
+    }
+
+    const [dx, dy, dz] = stockDims;
+    const inferredDia =
+      axis === 'X' ? Math.max(dy, dz) : axis === 'Y' ? Math.max(dx, dz) : Math.max(dx, dy);
+    const inferredLen = axis === 'X' ? dx : axis === 'Y' ? dy : dz;
+
+    const diameter = stockDiameterMm && stockDiameterMm > 0 ? stockDiameterMm : inferredDia;
+    const length = stockLengthMm && stockLengthMm > 0 ? stockLengthMm : inferredLen;
+    if (diameter <= 0 || length <= 0) return null;
+
+    const rotation: [number, number, number] =
+      axis === 'X' ? [0, 0, Math.PI / 2] : axis === 'Z' ? [Math.PI / 2, 0, 0] : [0, 0, 0];
+
+    return { axis, diameter, radius: diameter * 0.5, length, rotation };
+  }, [stockType, stockAxis, stockDiameterMm, stockLengthMm, stockDims]);
+
   const stockEdgeGeo = useMemo(() => {
+    if (roundBarSpec) return null;
     const box = new THREE.BoxGeometry(stockDims[0], stockDims[1], stockDims[2]);
     const edges = new THREE.EdgesGeometry(box);
     box.dispose();
     return edges;
-  }, [stockDims]);
+  }, [stockDims, roundBarSpec]);
+
+  const cylEdgeGeo = useMemo(() => {
+    if (!roundBarSpec) return null;
+    const cyl = new THREE.CylinderGeometry(
+      roundBarSpec.radius,
+      roundBarSpec.radius,
+      roundBarSpec.length,
+      48,
+      1,
+      false
+    );
+    const edges = new THREE.EdgesGeometry(cyl, 25);
+    cyl.dispose();
+    return edges;
+  }, [roundBarSpec]);
+
+  const cylGeneratorGeo = useMemo(() => {
+    if (!roundBarSpec) return null;
+    const r = roundBarSpec.radius;
+    const h = roundBarSpec.length * 0.5;
+    const positions = new Float32Array([
+      r, -h, 0, r, h, 0,
+      -r, -h, 0, -r, h, 0,
+      0, -h, r, 0, h, r,
+      0, -h, -r, 0, h, -r,
+    ]);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    return geo;
+  }, [roundBarSpec]);
 
   useEffect(() => {
     return () => {
-      stockEdgeGeo.dispose();
+      stockEdgeGeo?.dispose();
     };
   }, [stockEdgeGeo]);
+
+  useEffect(() => {
+    return () => {
+      cylEdgeGeo?.dispose();
+      cylGeneratorGeo?.dispose();
+    };
+  }, [cylEdgeGeo, cylGeneratorGeo]);
 
   const sectionGuideEdgeGeo = useMemo(() => {
     if (!sectionGuide) return null;
@@ -397,8 +474,38 @@ const Scene: React.FC<SceneProps> = ({
         </group>
       )}
 
-      {/* 3D Raw Stock Bounding Box Overlay (outside <Center>) */}
-      {showStockBox && modelBounds && (
+      {/* 3D Raw Stock Envelope Overlay (outside <Center>) */}
+      {showStockBox && modelBounds && roundBarSpec && (
+        <group rotation={roundBarSpec.rotation}>
+          <mesh raycast={() => null}>
+            <cylinderGeometry args={[roundBarSpec.radius, roundBarSpec.radius, roundBarSpec.length, 48, 1, false]} />
+            <meshBasicMaterial
+              color="#38bdf8"
+              transparent
+              opacity={0.05}
+              depthWrite={false}
+              side={THREE.DoubleSide}
+            />
+          </mesh>
+          {cylEdgeGeo && (
+            <lineSegments geometry={cylEdgeGeo} raycast={() => null} renderOrder={4}>
+              <lineBasicMaterial color="#38bdf8" transparent opacity={0.8} />
+            </lineSegments>
+          )}
+          {cylGeneratorGeo && (
+            <lineSegments geometry={cylGeneratorGeo} raycast={() => null} renderOrder={4}>
+              <lineBasicMaterial color="#38bdf8" transparent opacity={0.42} />
+            </lineSegments>
+          )}
+          <Html position={[0, roundBarSpec.length * 0.5 + 1.5, roundBarSpec.radius]} center style={{ pointerEvents: 'none' }}>
+            <div style={labelStyle}>Ø {fmtDim(roundBarSpec.diameter, unitSystem)}</div>
+          </Html>
+          <Html position={[roundBarSpec.radius + 2.5, 0, 0]} center style={{ pointerEvents: 'none' }}>
+            <div style={labelStyle}>L {fmtDim(roundBarSpec.length, unitSystem)}</div>
+          </Html>
+        </group>
+      )}
+      {showStockBox && modelBounds && !roundBarSpec && (
         <group>
           <mesh raycast={() => null}>
             <boxGeometry args={stockDims} />
@@ -410,9 +517,11 @@ const Scene: React.FC<SceneProps> = ({
               side={THREE.DoubleSide}
             />
           </mesh>
-          <lineSegments geometry={stockEdgeGeo} raycast={() => null} renderOrder={4}>
-            <lineBasicMaterial color="#38bdf8" transparent opacity={0.72} />
-          </lineSegments>
+          {stockEdgeGeo && (
+            <lineSegments geometry={stockEdgeGeo} raycast={() => null} renderOrder={4}>
+              <lineBasicMaterial color="#38bdf8" transparent opacity={0.72} />
+            </lineSegments>
+          )}
           <Html position={[0, stockDims[1] * 0.5 + 0.5, stockDims[2] * 0.5]} center style={{ pointerEvents: 'none' }}>
             <div style={labelStyle}>L {fmtDim(stockDims[0], unitSystem)}</div>
           </Html>

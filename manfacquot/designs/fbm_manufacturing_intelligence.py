@@ -798,6 +798,27 @@ class FBMManufacturingIntelligence:
             return labels['5-Axis']
         return labels['+Z']
 
+    @staticmethod
+    def _select_standard_round_bar_mm(part_od_mm: float) -> Tuple[float, float]:
+        """Select next standard metric round bar diameter with OD-scaled radial clean-up allowance."""
+        if part_od_mm <= 40.0:
+            radial_per_side = 1.0
+        elif part_od_mm <= 100.0:
+            radial_per_side = 1.5
+        else:
+            radial_per_side = 2.0
+
+        min_d = part_od_mm + 2.0 * radial_per_side
+        std_bars = (
+            6, 8, 10, 12, 14, 16, 18, 20, 22, 25, 28, 30, 32, 35, 38, 40, 42, 45,
+            50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100, 110, 120, 125, 130, 140,
+            150, 160, 180, 200, 220, 250, 300,
+        )
+        for bar in std_bars:
+            if bar >= min_d - 1e-6:
+                return float(bar), radial_per_side
+        return float(math.ceil(min_d / 10.0) * 10.0), radial_per_side
+
     def compute_setups_and_stock(
         self,
         geometric_data: Dict,
@@ -829,27 +850,75 @@ class FBMManufacturingIntelligence:
             or (two_equal and len(turned_features) >= 1)
         )
 
-        stock_allowance_mm = 3.0
-        pad = stock_allowance_mm * 2.0
+        stock_allowance_mm = 1.5
         stock_diameter_mm = None
         stock_length_mm = None
+        stock_axis: Optional[str] = None
 
         if is_cylindrical and lx > 0 and ly > 0 and lz > 0:
-            # Identify axial vs radial pair among [lx, ly, lz]
-            diffs = [
-                (abs(ly - lz), 0, (ly, lz), lx),
-                (abs(lx - lz), 1, (lx, lz), ly),
-                (abs(lx - ly), 2, (lx, ly), lz),
-            ]
-            diffs.sort(key=lambda t: t[0])
-            _, _, radial_pair, axial_len = diffs[0]
-            stock_diameter_mm = round(max(radial_pair) + pad, 2)
-            stock_length_mm = round(axial_len + pad, 2)
-            stock_bbox_mm = [round(lx + pad, 2), round(ly + pad, 2), round(lz + pad, 2)]
+            # Determine spindle axis by voting over turned_features orientations first,
+            # falling back to the unique non-equal bounding-box axis.
+            axis_counts: Dict[str, int] = {}
+            for f in turned_features:
+                if f.get('orientation') is None:
+                    continue
+                ak, _, _ = self._signed_axis_bucket(f.get('orientation'), f.get('accessibility') or 'Top')
+                canon = ak.lstrip('+-') if ak != '5-Axis' else ''
+                if canon in ('X', 'Y', 'Z'):
+                    axis_counts[canon] = axis_counts.get(canon, 0) + 1
+
+            if axis_counts:
+                stock_axis = max(axis_counts.items(), key=lambda kv: kv[1])[0]
+            else:
+                diffs = [
+                    (abs(ly - lz), 'X'),
+                    (abs(lx - lz), 'Y'),
+                    (abs(lx - ly), 'Z'),
+                ]
+                diffs.sort(key=lambda t: t[0])
+                stock_axis = diffs[0][1]
+
+            if stock_axis == 'X':
+                radial_pair, axial_len = (ly, lz), lx
+            elif stock_axis == 'Y':
+                radial_pair, axial_len = (lx, lz), ly
+            else:
+                radial_pair, axial_len = (lx, ly), lz
+
+            stock_diameter_mm, radial_allow = self._select_standard_round_bar_mm(max(radial_pair))
+            if axial_len <= 50.0:
+                axial_allow = 4.0
+            elif axial_len <= 150.0:
+                axial_allow = 5.0
+            else:
+                axial_allow = 6.0
+            stock_length_mm = round(axial_len + axial_allow, 2)
+            stock_allowance_mm = round(radial_allow, 2)
+
+            if stock_axis == 'X':
+                stock_bbox_mm = [stock_length_mm, stock_diameter_mm, stock_diameter_mm]
+            elif stock_axis == 'Y':
+                stock_bbox_mm = [stock_diameter_mm, stock_length_mm, stock_diameter_mm]
+            else:
+                stock_bbox_mm = [stock_diameter_mm, stock_diameter_mm, stock_length_mm]
+
             stock_volume_cm3 = (math.pi / 4.0) * (stock_diameter_mm ** 2) * stock_length_mm / 1000.0
             stock_type = "Round Bar"
         else:
-            stock_bbox_mm = [round(max(lx + pad, 0.0), 2), round(max(ly + pad, 0.0), 2), round(max(lz + pad, 0.0), 2)]
+            def _plate_pad(dim: float) -> float:
+                if dim <= 50.0:
+                    return 3.0  # 1.5 mm/side
+                if dim <= 150.0:
+                    return 4.0  # 2.0 mm/side
+                return 6.0  # 3.0 mm/side
+
+            px, py, pz = _plate_pad(lx), _plate_pad(ly), _plate_pad(lz)
+            stock_allowance_mm = round(max(px, py, pz) * 0.5, 2) if max(lx, ly, lz) > 0 else 1.5
+            stock_bbox_mm = [
+                round(max(lx + px, 0.0), 2) if lx > 0 else 0.0,
+                round(max(ly + py, 0.0), 2) if ly > 0 else 0.0,
+                round(max(lz + pz, 0.0), 2) if lz > 0 else 0.0,
+            ]
             stock_volume_cm3 = (stock_bbox_mm[0] * stock_bbox_mm[1] * stock_bbox_mm[2]) / 1000.0
             stock_type = "Plate / Block"
 
@@ -870,6 +939,7 @@ class FBMManufacturingIntelligence:
 
         stock_analysis = {
             "stock_type": stock_type,
+            "stock_axis": stock_axis,
             "stock_allowance_mm": stock_allowance_mm,
             "part_bbox_mm": [round(lx, 2), round(ly, 2), round(lz, 2)],
             "stock_bbox_mm": stock_bbox_mm,

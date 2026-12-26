@@ -864,6 +864,10 @@ class Tier1SmartViewTests(TestCase):
         }
         setups, stock = fbm_manufacturing_intelligence.compute_setups_and_stock(cyl_data, "Aluminum 6061")
         self.assertEqual(stock["stock_type"], "Round Bar")
+        self.assertEqual(stock["stock_axis"], "Y")
+        self.assertEqual(stock["stock_diameter_mm"], 32.0)
+        self.assertEqual(stock["stock_length_mm"], 95.0)
+        self.assertEqual(stock["stock_bbox_mm"], [32.0, 95.0, 32.0])
         self.assertGreater(stock["stock_volume_cm3"], stock["part_volume_cm3"])
         self.assertGreater(stock["buy_to_fly_ratio"], 1.0)
         self.assertGreaterEqual(len(setups), 2)
@@ -872,10 +876,27 @@ class Tier1SmartViewTests(TestCase):
         )
         self.assertEqual(setups[0]["setup_id"], "spindle")
 
-        # Plate / Block (prismatic part)
+        # Round Bar oriented along X-axis (OD 45mm -> min 48mm -> snaps to Ø50mm, len 120mm -> 125mm)
+        cyl_x_data = {
+            "volume_cm3": 140.0,
+            "bbox_mm": [120.0, 45.0, 45.0],
+            "surface_area_cm2": 220.0,
+            "fbm_features": [
+                {"feature_id": 0, "feature_type": "Circular Boss", "orientation": {"x": 1, "y": 0, "z": 0}, "volume": 100.0},
+            ],
+            "fbm_operations": [],
+        }
+        _, stock_x = fbm_manufacturing_intelligence.compute_setups_and_stock(cyl_x_data, "Steel 4140")
+        self.assertEqual(stock_x["stock_type"], "Round Bar")
+        self.assertEqual(stock_x["stock_axis"], "X")
+        self.assertEqual(stock_x["stock_diameter_mm"], 50.0)
+        self.assertEqual(stock_x["stock_length_mm"], 125.0)
+        self.assertEqual(stock_x["stock_bbox_mm"], [125.0, 50.0, 50.0])
+
+        # Plate / Block (prismatic part with proportional per-axis allowances)
         plate_data = {
             "volume_cm3": 80.0,
-            "bbox_mm": [100.0, 60.0, 20.0],
+            "bbox_mm": [180.0, 60.0, 20.0],
             "surface_area_cm2": 180.0,
             "fbm_features": [
                 {"feature_id": 0, "feature_type": "Rectangular Pocket", "orientation": {"x": 0, "y": 0, "z": 1}, "volume": 15.0},
@@ -888,6 +909,8 @@ class Tier1SmartViewTests(TestCase):
         }
         p_setups, p_stock = fbm_manufacturing_intelligence.compute_setups_and_stock(plate_data, "Steel 1018")
         self.assertEqual(p_stock["stock_type"], "Plate / Block")
+        self.assertIsNone(p_stock["stock_axis"])
+        self.assertEqual(p_stock["stock_bbox_mm"], [186.0, 64.0, 23.0])
         self.assertEqual(len(p_setups), 2)
         self.assertAlmostEqual(
             sum(s["cut_volume_cm3"] for s in p_setups), p_stock["total_cut_volume_cm3"], places=1

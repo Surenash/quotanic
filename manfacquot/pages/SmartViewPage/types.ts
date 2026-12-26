@@ -109,6 +109,7 @@ export interface SetupPlanItem {
 
 export interface StockAnalysis {
   stock_type: string;
+  stock_axis?: 'X' | 'Y' | 'Z' | null;
   stock_allowance_mm: number;
   part_bbox_mm: [number, number, number];
   stock_bbox_mm: [number, number, number];
